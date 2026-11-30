@@ -1051,7 +1051,7 @@ QJsonObject overrideTarget(const QJsonObject& req)
     if (req.contains("ra_hours") && req.contains("dec_deg")) {
         const double ra = req["ra_hours"].toDouble(), dec = req["dec_deg"].toDouble();
         const Astro::AltAz aa = Astro::altAz({ra, dec}, g_run.o.site, now);
-        if (aa.alt < 25) return failure(QString("RA %1 h Dec %2 deg is at altitude %3 deg now; refusing").arg(ra, 0, 'f', 3).arg(dec, 0, 'f', 2).arg(aa.alt, 0, 'f', 0));
+        if (aa.alt < 10) return failure(QString("RA %1 h Dec %2 deg is at altitude %3 deg now; refusing").arg(ra, 0, 'f', 3).arg(dec, 0, 'f', 2).arg(aa.alt, 0, 'f', 0));
         t = {{"ok", true}, {"key", req["name"].toString(QString("RA%1_Dec%2").arg(ra, 0, 'f', 2).arg(dec, 0, 'f', 1))}, {"ra_hours", ra}, {"dec_deg", dec}};
     } else {
         Planner::Options o = g_run.o; o.weather.clear();
@@ -1281,7 +1281,7 @@ QJsonObject skyRefHop(const QJsonObject& t, double exposure, int iso)
     call("monitor", {{"auto_stack", false}}); call("target", {{"name", "sky_ref"}});
     QJsonArray frames; QString err;
     for (const int side : {-1, 1}) {
-        const QJsonObject g = call("goto_altaz", {{"alt_deg", alt}, {"az_deg", az + side * daz}, {"wait", true}, {"timeout", 120}}, 150000);
+        const QJsonObject g = call("goto_altaz", {{"alt_deg", alt}, {"az_deg", az + side * daz}, {"wait", true}, {"timeout", 120}, {"keep_tracking", true}}, 150000);   // tracking off here outlived the hop (2026-11-29)
         if (!g["ok"].toBool()) { err = "goto_altaz: " + g["error"].toString(); continue; }
         for (int k = 0; k < 2; ++k) {
             const QJsonObject f = call("snapshot", {{"exposure", exposure}, {"iso", iso}, {"timeout", int(exposure) + 40}}, (int(exposure) + 60) * 1000);

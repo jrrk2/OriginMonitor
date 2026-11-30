@@ -203,8 +203,18 @@ QJsonObject ControlServer::doGoto(const QJsonObject& req)
         cur = queryMount(3000);
         if (cur.isEmpty()) continue;
         if (!cur["IsGotoOver"].toBool()) started = true;
-        if ((started || t.elapsed() > 8000) && cur["IsGotoOver"].toBool())
-            return QJsonObject{{"ok", true}, {"mount", cur}, {"elapsed_ms", (int)t.elapsed()}};
+        if ((started || t.elapsed() > 8000) && cur["IsGotoOver"].toBool()) {
+            // GotoRaDec does not undo an earlier EnableTracking false (goto_altaz, the sky reference hop): on 2026-11-29 every target after 19:01 trailed at the
+            // sidereal rate, IsTracking false all night. An RA/Dec goto is always meant to track, so switch it on when the firmware left it off.
+            bool fixed = false;
+            if (!cur["IsTracking"].toBool(true)) {
+                m_backend->sendCommand("EnableTracking", "Mount", QJsonObject{{"Value", true}});
+                const QJsonObject ta = waitResponse(m_backend->lastSequenceId(), 5000);
+                fixed = !ta.isEmpty() && ta["ErrorCode"].toInt() == 0;
+                qInfo() << "goto: the mount was not tracking after GotoRaDec; EnableTracking true" << (fixed ? "ok" : "failed");
+            }
+            return QJsonObject{{"ok", true}, {"mount", cur}, {"elapsed_ms", (int)t.elapsed()}, {"tracking_restored", fixed}};
+        }
     }
     return QJsonObject{{"ok", false}, {"error", "goto did not complete"}, {"mount", cur}};
 }
