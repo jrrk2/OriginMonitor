@@ -99,7 +99,6 @@ void CommandInterface::setupUI() {
         "EnablePec",
         "EnableTracking",
         "GetMountConfig",
-        "GotoAltAzm",
         "GotoEnc",
         "GotoRaDec",
         "IsAligned",

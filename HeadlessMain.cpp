@@ -159,7 +159,7 @@ const QList<Cmd>& commands()
         v.append({"focus-sweep", "action", "Move the focuser through positions around the current one, take frames, score the star HFR in-process and report the best position (restores the start unless --apply).", "", true, false,
                   {O("span", 'i', "steps either side of the current position", "600"), O("step", 'i', "step between positions", "100"), O("exposure", 'd', "seconds per frame", "4"), O("frames", 'i', "snapshots per position (median)", "3"),
                    O("dir", 's', "snapshot directory (default: temp)"), O("apply", 'b', "leave the focuser at the best position")}});
-        v.append({"hostalign", "action", "Alignment, gotos, tracking and focus by the host, the PI.N.S. way: a fake initialisation, plate solves (short untracked frames at high ISO) fitted with a pointing model (base tilt, encoder zeros, flexure, cone), moves by GotoAltAzm in the fake frame within the cable limit (timed rate slews in reserve), tracks handed to the firmware as TargetTrack paths, and a host V-curve focus fitted with a hyperbola. Actions: status, calibrate, goto, track, focus, neutral (cables hang straight here), reset. State in $ORIGIN_HOSTALIGN_DIR or ~/.config/origin (host_model.json, cordwrap.json). No clock cutoff: it is dark enough when frames plate-solve; the Sun must be below the horizon and no move aims within 30 deg of it.", "", true, false,
+        v.append({"hostalign", "action", "Alignment, gotos, tracking and focus by the host, the PI.N.S. way: a fake initialisation, plate solves (short untracked frames at high ISO) fitted with a pointing model (base tilt, encoder zeros, flexure, cone), moves by alt/az gotos (sent as GotoRaDec) in the fake frame within the cable limit (timed rate slews in reserve), tracks handed to the firmware as TargetTrack paths, and a host V-curve focus fitted with a hyperbola. Actions: status, calibrate, goto, track, focus, neutral (cables hang straight here), reset. State in $ORIGIN_HOSTALIGN_DIR or ~/.config/origin (host_model.json, cordwrap.json). No clock cutoff: it is dark enough when frames plate-solve; the Sun must be below the horizon and no move aims within 30 deg of it.", "", true, false,
                   [] { QList<Arg> a = {P("action", 's', "status | calibrate | goto | track | focus | neutral | reset", false),
                             O("points", 'i', "calibrate: points on the golden spiral", "12"), O("wait", 'd', "calibrate: minutes to keep retrying the first solve while the sky is too bright", "0"), O("point-min-alt", 'd', "calibrate: lowest point, deg", "25"), O("point-max-alt", 'd', "calibrate: highest point, deg", "75"),
                             O("exposure", 'd', "seconds per frame (solves and focus): short, as the mount does not track (0.5 s trails at most ~5 px)", "0.5"), O("iso", 'i', "ISO (high, for the short frames)", "6400"),
@@ -188,7 +188,7 @@ const QList<Cmd>& commands()
                                        O("sky-ref", 'd', "minutes between sky reference hops on targets wider than the field (0: none): the same altitude, offset in azimuth either side, frames for the stacker's sky level", "0"),
                                        O("sky-ref-size", 'd', "sky reference hops on targets at least this big, arcmin (the field is 75 x 50)", "50"),
                                        O("twilight-survey", 'o', "on|off use the wait between the slew guard (Sun -12) and the first block (Sun -18) for the obstruction survey of tonight's places (see survey)", "on"),
-                                       O("dark-sky-check", 'o', "on|off at the first block of a moonless night (Moon below -5 deg), at most every --dark-sky-every nights: ~6 min of 20 s frames on the places the glare map doubts (bright on one night only), low in the south and near the zenith, read against the dark baseline into the glare map (a place is glare once it is bright on two nights)", "on"),
+                                       O("dark-sky-check", 'o', "on|off at the first block of a moonless night (Moon below -5 deg), at most every --dark-sky-every nights: ~6 min of 20 s frames on the places the glare map doubts (bright on one night only), low in the south and near the zenith, read against the dark baseline into the glare map (a place is glare once it is bright on two nights). Off by default since 2026-11-30: it holds up the first block", "off"),
                                        O("dark-sky-every", 'd', "nights between dark-sky checks", "6")};
                        QList<Arg> pa = plannerArgs();
                        for (Arg& x : pa) if (x.name == "min-quality") x.help += " (run default 0.2: the forecast is a soft prior, the sky monitor decides)";
@@ -237,7 +237,7 @@ const QList<Cmd>& commands()
         v.append({"forecast-accuracy", "planning", "How good the weather forecast has been: compares the archived dusk forecast of each night with the frames the sequencer took (usable fraction per hour). Writes forecast_accuracy.csv/.json in the data dir; reports bias (positive = the sky was better than forecast).", "", false, true, {}});
         v.append({"autorun", "planning", "Dusk launcher for cron (every 5 minutes): once per night, if the telescope is out and reachable, starts the daemon, connects, initializes the mount if needed and starts 'run --unattended --mail' in the background. Does nothing (quietly) when the telescope does not answer, when nothing is observable, when rain is forecast (with --stop-for-rain), or when ~/.config/origin/autorun.off exists. Slews the telescope: only schedule it if that is wanted.", "", true, false,
                   [] { QList<Arg> a = {O("telescope", 's', "telescope host", "192.168.1.195"), O("stop-for-rain", 'b', "do not launch on a rain forecast, and pass --stop-for-rain to the run (off by default)"), O("start-after", 's', "\"dusk\" (autorun begins when the Sun is below --probe-sun-alt; the run itself waits for -12 deg) or a local HH:MM; never act before this", "dusk"), O("probe-sun-alt", 'd', "Sun altitude below which autorun starts: raises the tube, probes with plate solves (exposure scaled to the sky brightness) and initializes; the run still waits for -12", "-7"), O("stop-before-dawn", 'd', "minutes before the end of darkness after which no run is started", "60"),
-                                       O("sky-ref", 'd', "passed to the run: minutes between sky reference hops on targets wider than the field (frames of blank sky at the same altitude either side; 0: none)", "30"),
+                                       O("sky-ref", 'd', "passed to the run: minutes between sky reference hops on targets wider than the field (frames of blank sky at the same altitude either side; 0: none, the default since 2026-11-30: a hop stops the stacking)", "0"),
                                        O("dry-run", 'b', "say what would be done, do nothing"), O("init-fallback", 'o', "off | fake-init: after a failed initialize, fake-initialize, goto sky on the other side of the meridian and retry (UNTESTED on the real mount; off by default)", "off"), O("ignore-time", 'b', "skip the evening/dawn time gates (testing)"), O("no-mail", 'b', "send no e-mails (testing)"), O("iso", 'i', "ISO for the run", "800"), O("max-exposure", 'd', "longest exposure for the run, s", "20")};
                        return a + plannerArgs(); }()});
         v.append({"park", "planning", "Save the stack and slew to Polaris (safe park).", "", true, false, {}});
@@ -992,7 +992,8 @@ struct RunState {
     QString night; QJsonArray plan; int block = -1;         // tonight's plan and the block being run (for run_state.json)
     QJsonObject current;                                    // what is being observed now: {key, until, override}
     qint64 controlDone = 0; bool replan = false, stop = false;
-    bool mail = false; int auxReboots = 0;                  // --mail (alerts as well as the summary); reboots tried tonight for a dead aux bus
+    bool mail = false, trailAlerted = false; int auxReboots = 0;               // --mail (alerts as well as the summary); reboots tried tonight for a dead aux bus
+    QDateTime lastDewCheck; bool dewAlerted = false, dewRisk = false;       // dewWatch()
     double skyRefMin = 0;                                   // --sky-ref
     double skyRefSize = 50;                                 // --sky-ref-size
 };
@@ -1281,7 +1282,7 @@ QJsonObject skyRefHop(const QJsonObject& t, double exposure, int iso)
     call("monitor", {{"auto_stack", false}}); call("target", {{"name", "sky_ref"}});
     QJsonArray frames; QString err;
     for (const int side : {-1, 1}) {
-        const QJsonObject g = call("goto_altaz", {{"alt_deg", alt}, {"az_deg", az + side * daz}, {"wait", true}, {"timeout", 120}, {"keep_tracking", true}}, 150000);   // tracking off here outlived the hop (2026-11-29)
+        const QJsonObject g = call("goto_altaz", {{"alt_deg", alt}, {"az_deg", az + side * daz}, {"wait", true}, {"timeout", 120}}, 150000);
         if (!g["ok"].toBool()) { err = "goto_altaz: " + g["error"].toString(); continue; }
         for (int k = 0; k < 2; ++k) {
             const QJsonObject f = call("snapshot", {{"exposure", exposure}, {"iso", iso}, {"timeout", int(exposure) + 40}}, (int(exposure) + 60) * 1000);
@@ -1294,6 +1295,35 @@ QJsonObject skyRefHop(const QJsonObject& t, double exposure, int iso)
         }
     }
     return {{"ok", !frames.isEmpty()}, {"frames", frames.size()}, {"alt_deg", alt}, {"daz_deg", daz}, {"separation_deg", sep}, {"error", err}};
+}
+
+// Dew watch, every 10 min of a block: the environment sensor (air, dew point, humidity, the corrector's front cell) and the dew heater (Auto/Manual, aggression
+// 1-10, output 0-2). The front cell is what fogs: on 2026-11-29, air at the dew point all night (100%), the heater flat out at 2.0 kept it at ~41 C, 33 C clear,
+// so the optics stayed dry. A front cell within 2 C of the dew point is a dew risk: the "dew" records say dew_suspected (the frames of that time are suspect), one alert mail.
+// The heater at full output with air within 0.5 C of the dew point is logged too (it has no more to give), but not alerted while the front cell is clear.
+void dewWatch(const QJsonObject& t)
+{
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    if (g_run.lastDewCheck.isValid() && g_run.lastDewCheck.secsTo(now) < 600) return;
+    g_run.lastDewCheck = now;
+    const QJsonObject last = call("status", {}, 15000)["last"].toObject();
+    const QJsonObject env = last["Environment/GetStatus"].toObject(), dh = last["DewHeater/GetStatus"].toObject();
+    if (env.isEmpty()) return;
+    const double air = env["AmbientTemperature"].toDouble(), dew = env["DewPoint"].toDouble(), hum = env["Humidity"].toDouble();
+    const bool hasFront = env.contains("FrontCellTemperature");
+    const double front = env["FrontCellTemperature"].toDouble(), level = dh["HeaterLevel"].toDouble(-1);
+    const bool risk = hasFront && front - dew < 2.0, heaterFull = level >= 1.95 && air - dew < 0.5;
+    QJsonObject rec{{"target", t["key"]}, {"air_c", air}, {"dew_point_c", dew}, {"humidity", hum}, {"heater_level", level}, {"heater_mode", dh["Mode"]}, {"aggression", dh["Aggression"]},
+                    {"dew_suspected", risk}, {"heater_full", heaterFull}};
+    if (hasFront) { rec["front_cell_c"] = front; rec["front_margin_c"] = front - dew; }
+    runLog("dew", rec);
+    g_run.dewRisk = risk;
+    if (risk && !g_run.dewAlerted) {
+        g_run.dewAlerted = true;
+        mailAlert("dew risk on the corrector", QString("The corrector's front cell is at %1 C, %2 C above the dew point (%3 C; air %4 C, humidity %5%). The dew heater is %6 at output %7 of 2 (aggression %8). "
+                  "The run log's dew records mark the suspect period; check the corrector.").arg(front, 0, 'f', 1).arg(front - dew, 0, 'f', 1).arg(dew, 0, 'f', 1).arg(air, 0, 'f', 1).arg(hum, 0, 'f', 0)
+                  .arg(dh["Mode"].toString("unknown")).arg(level, 0, 'f', 2).arg(dh["Aggression"].toInt()));
+    }
 }
 
 RunResult runTarget(const QJsonObject& t, const QDateTime& endUtc, int depth, bool isOverride)
@@ -1518,8 +1548,18 @@ RunResult runTarget(const QJsonObject& t, const QDateTime& endUtc, int depth, bo
                 trailedFrames = 0; call("set", {{"exposure", 0.5}, {"iso", iso}}); startSeq(exposure, iso, endUtc, true); lastTick = now; continue;
             }
         } else if (lastV == "trailed") {
-            if (++trailedFrames >= 2 && regotos < 3) {
+            if (++trailedFrames >= 2 && regotos >= 3 && !g_run.trailAlerted) {
+                // re-gotos have not cured it: tell someone tonight, not in the morning summary (2026-11-29: ten hours of trailed frames, nobody told)
+                g_run.trailAlerted = true;
+                const QJsonObject ms = call("mount_status", {{"fresh", true}}, 15000)["mount"].toObject();
+                mailAlert("stars still trailed after 3 re-gotos", QString("Target %1: every frame trailed, three re-gotos did not help. The mount reports IsTracking %2. "
+                          "Check for a snag or a slipping axis; the run carries on.").arg(t["key"].toString(), ms.isEmpty() ? QString("unknown") : ms["IsTracking"].toBool() ? "true" : "false"));
+            }
+            if (trailedFrames >= 2 && regotos < 3) {
                 call("sequence", {{"action", "stop"}, {"reason", "trailed stars: re-centring"}});
+                // a mount left with tracking off (an alt-az goto's EnableTracking false outlived a sky reference hop, 2026-11-29) trails at the sidereal rate
+                const QJsonObject ms = call("mount_status", {{"fresh", true}}, 15000)["mount"].toObject();
+                if (!ms.isEmpty() && !ms["IsTracking"].toBool(true)) runLog("tracking_on", {{"target", t["key"]}, {"ok", call("tracking", {{"enabled", true}})["ok"]}, {"why", "trailed stars and IsTracking false"}});
                 const QJsonObject g = call("goto", {{"ra_hours", t["ra_hours"]}, {"dec_deg", t["dec_deg"]}, {"timeout", 240}}, 300000);
                 runLog("regoto", {{"target", t["key"]}, {"why", "trailed stars (mount not tracking correctly)"}, {"ok", g["ok"]}, {"count", ++regotos}});
                 trailedFrames = 0; call("set", {{"exposure", 0.5}, {"iso", iso}}); startSeq(exposure, iso, endUtc, true); lastTick = now; continue;
@@ -1533,6 +1573,7 @@ RunResult runTarget(const QJsonObject& t, const QDateTime& endUtc, int depth, bo
         const bool undecided = lastV == "defocused" && !defocusIsCloud;                // focus or cloud, not known until the sweep: leave the cloud timer as it is
         if (probing) { if (!cloudSince.isValid()) cloudSince = now; cloudMinTotal += lastTick.secsTo(now) / 60.0; } else if (!undecided) cloudSince = QDateTime();
         lastTick = now;
+        dewWatch(t);
         // a sky reference hop on a target that fills the field (--sky-ref-size, 50 arcmin, the field's short side; 75 until 2026-11-24, when only M44 qualified
         // and the Double Cluster and M81 + M82, 60 arcmin, did not): at the first good frame, then every --sky-ref minutes of the block
         if (g_run.skyRefMin > 0 && t["size_arcmin"].toDouble() >= g_run.skyRefSize && !probing && (lastV == "clear" || lastV == "hazy" || lastV == "moon_glow")
@@ -1719,7 +1760,7 @@ QJsonObject cmdRun(const Parsed& p, const Cmd& c)
             const QDateTime t = QDateTime::currentDateTimeUtc();
             const bool moonless = Astro::moonAltitude(g_run.o.site, t) < -5 && Astro::moonAltitude(g_run.o.site, t.addSecs(900)) < -5;
             const bool sunDown = Astro::altAz(Astro::sunPosition(t), g_run.o.site, t).alt < -18;
-            if (!darkChecked && str(p, "dark-sky-check", "on") != "off" && moonless && sunDown && t.secsTo(end) > 30 * 60) {
+            if (!darkChecked && str(p, "dark-sky-check", "off") == "on" && moonless && sunDown && t.secsTo(end) > 30 * 60) {
                 darkChecked = true;
                 QDate last; for (const QFileInfo& fi : QDir(originDataDir()).entryInfoList({"sky_survey_*.json"}, QDir::Files))
                     { const QDate d = QDate::fromString(fi.baseName().section('_', -1), "yyyyMMdd"); if (d.isValid() && (!last.isValid() || d > last)) last = d; }
@@ -1780,20 +1821,11 @@ bool readAltAz(double* altDeg, double* azDeg)
     return true;
 }
 
-Astro::Equatorial altAzToJ2000(double altDeg, double azDeg, const Astro::Site& site, const QDateTime& utc)
-{
-    const double r = M_PI / 180.0, a = altDeg * r, A = azDeg * r, phi = site.latDeg * r;
-    const double sinDec = std::sin(a) * std::sin(phi) + std::cos(a) * std::cos(phi) * std::cos(A), dec = std::asin(std::clamp(sinDec, -1.0, 1.0));
-    const double H = std::atan2(-std::sin(A) * std::cos(a), std::sin(a) * std::cos(phi) - std::cos(a) * std::sin(phi) * std::cos(A));
-    const double jd = Astro::julianDate(utc);
-    double ra = std::fmod(Astro::lstDegrees(jd, site.lonDeg) - H / r + 720.0, 360.0);
-    return Astro::precess({ra / 15.0, dec / r}, jd, 2451545.0);
-}
 
 QJsonObject gotoAltAz(double alt, double az, const Astro::Site& site, int timeoutS)
 {
     const QDateTime now = QDateTime::currentDateTimeUtc();
-    const Astro::Equatorial eq = altAzToJ2000(alt, az, site, now);
+    const Astro::Equatorial eq = Astro::altAzToJ2000(alt, az, site, now);
     const Astro::AltAz chk = Astro::altAz(eq, site, now);               // round trip: must land on the requested position
     if (std::abs(chk.alt - alt) > 0.1 || std::abs(std::remainder(chk.az - az, 360.0)) > 0.1) return failure(QString("alt/az conversion check failed (%1,%2 -> %3,%4)").arg(alt).arg(az).arg(chk.alt).arg(chk.az));
     if (alt < 20) return failure("refusing a target below 20 deg altitude");
@@ -2813,7 +2845,7 @@ QString stateDir() { return qEnvironmentVariable("ORIGIN_HOSTALIGN_DIR", QDir::h
 struct Rung { int rate; double speed, above; };
 const Rung kLadder[] = {{9, 4.0, 8}, {8, 2.0, 3}, {7, 0.97, 0.8}, {6, 0.27, 0}};
 const double kTolerance = 0.05;      // deg, for the reserve rate ladder
-const double kArrived = 0.5;         // deg: a GotoAltAzm this close has arrived; the plate solve, not the encoders, says exactly where
+const double kArrived = 0.5;         // deg: an alt/az goto this close has arrived; the plate solve, not the encoders, says exactly where
 
 bool encoders(Ctx& c, double* e0, double* e1, QJsonObject* mountOut = nullptr)
 {
@@ -2841,7 +2873,7 @@ void halt() { call("slew_rates", {{"alt", 0}, {"azm", 0}}, 8000); sleepMs(300); 
 // Both axes at once by timed rate moves, checked against the encoders, up to 10 rounds. Azimuth is planned in the cable count, never across the far side.
 QString ensureFirmwareReady(const Astro::Site& site);
 
-// The coarse part of a move by the firmware's own GotoAltAzm, in its (fake-initialised) frame = encoders + two constants read from the mount now. Legs of at
+// The coarse part of a move by an alt/az goto (sent as GotoRaDec since 2026-11-30, GotoAltAzm before), in its (fake-initialised) frame = encoders + two constants read from the mount now. Legs of at
 // most 120 deg of azimuth in the direction the cables need, so the firmware's shortest way is the way wanted; the encoders are polled through each leg so the
 // cable count follows the move. Tracking is switched off at the end of each leg. Returns an error; the caller then finishes (or does the whole move) by rates.
 QString firmwareGoto(Ctx& c, double target0, double enc1)
@@ -2862,7 +2894,7 @@ QString firmwareGoto(Ctx& c, double target0, double enc1)
         const double stepDeg = std::clamp(d, -120.0, 120.0);
         const double alt = enc1 + altOff, az = std::fmod(std::fmod(now0 + stepDeg + azOff, 360.0) + 360.0, 360.0);
         const QJsonObject r = call("goto_altaz", {{"alt_deg", alt}, {"az_deg", az}, {"wait", false}}, 15000);
-        if (!r["ok"].toBool()) return "GotoAltAzm: " + r["error"].toString();
+        if (!r["ok"].toBool()) return "goto_altaz: " + r["error"].toString();
         QElapsedTimer t; t.start(); bool started = false;
         while (t.elapsed() < 150000) {
             sleepMs(400);
@@ -2892,20 +2924,20 @@ QString moveTo(Ctx& c, double enc0, double enc1)
         const Astro::AltAz sun = Astro::altAz(Astro::sunPosition(t), c.site, t);
         if (HostAlign::separationDeg(to.alt, to.az, sun.alt, sun.az) < 30) return QString("refusing to aim within 30 deg of the Sun (alt %1 az %2)").arg(to.alt, 0, 'f', 0).arg(to.az, 0, 'f', 0);
     }
-    // Moves are the firmware's GotoAltAzm (within 0.001 deg on the encoders, 12 Nov 2026), checked against the encoders and repeated once if more than kArrived out. The timed
-    // rate ladder below is kept in reserve: it runs only if GotoAltAzm fails or misses twice, or with ORIGIN_HOSTALIGN_RATE_MOVES=1.
+    // Moves are alt/az gotos (GotoAltAzm until 2026-11-30, GotoRaDec of the same position since) (within 0.001 deg on the encoders, 12 Nov 2026), checked against the encoders and repeated once if more than kArrived out. The timed
+    // rate ladder below is kept in reserve: it runs only if the goto fails or misses twice, or with ORIGIN_HOSTALIGN_RATE_MOVES=1.
     if (qEnvironmentVariable("ORIGIN_HOSTALIGN_RATE_MOVES") != "1") {
         QString g;
         for (int tryNo = 0; tryNo < 2; ++tryNo) {
             g = firmwareGoto(c, target0, enc1);
             if (!g.isEmpty()) break;
-            if (!encoders(c, &now0, &now1)) { g = "no encoder reading after GotoAltAzm"; break; }
+            if (!encoders(c, &now0, &now1)) { g = "no encoder reading after an alt/az goto"; break; }
             // the exact position is the plate solve's (each calibration point, and --centre for gotos): the encoders need only show that the goto arrived
             const double m0 = std::fabs(target0 - c.wrap.turned()), m1 = std::fabs(enc1 - now1);
             if (m0 < kArrived && m1 < kArrived) return QString();
-            g = QString("GotoAltAzm ended %1 / %2 deg from the target").arg(target0 - c.wrap.turned(), 0, 'f', 3).arg(enc1 - now1, 0, 'f', 3);
+            g = QString("the alt/az goto ended %1 / %2 deg from the target").arg(target0 - c.wrap.turned(), 0, 'f', 3).arg(enc1 - now1, 0, 'f', 3);
         }
-        note({{"hostalign", "GotoAltAzm move did not arrive; finishing by rates (reserve)"}, {"why", g}});
+        note({{"hostalign", "alt/az goto did not arrive; finishing by rates (reserve)"}, {"why", g}});
     }
     for (int attempt = 0; attempt < 10; ++attempt) {
         if (!encoders(c, &now0, &now1)) return "lost the encoder reading during a move";
@@ -2964,7 +2996,7 @@ QString ensureFirmwareReady(const Astro::Site& site)
 {
     const QJsonObject tc = call("status", {{"fresh", true}}, 10000)["last"].toObject()["TaskController/GetStatus"].toObject();
     if (tc["IsReady"].toBool()) return QString();
-    note({{"hostalign", "fake initialisation, so that the firmware takes GotoAltAzm moves and tracks"}});
+    note({{"hostalign", "fake initialisation, so that the firmware takes alt/az gotos and tracks"}});
     const QJsonObject r = call("initialize", {{"fake", true}, {"lat_deg", site.latDeg}, {"lon_deg", site.lonDeg}, {"wait", true}, {"timeout", 180}}, 240000);
     if (!r["ok"].toBool() && r["outcome"].toString() != "succeeded") return "fake initialisation failed: " + (r["summary"].toString().isEmpty() ? r["error"].toString() : r["summary"].toString());
     // the initialisation leaves the mount tracking (18.6"/s in azimuth, 12 Nov 2026): off at once, so nothing moves that the host did not ask for
@@ -3174,7 +3206,7 @@ QJsonObject cmdHostAlign(const Parsed& p, const Cmd& c)
         return out;
     }
 
-    // calibrate, goto and focus need no firmware alignment: positions come from plate solves. Moves are GotoAltAzm, which fake-initialises the firmware on
+    // calibrate, goto and focus need no firmware alignment: positions come from plate solves. Moves are alt/az gotos, which fake-initialises the firmware on
     // first use (firmwareGoto); a track needs it too, because TargetTrack paths are in its frame
     if (action == "track") { if (const QString bad = HA::ensureFirmwareReady(x.site); !bad.isEmpty()) return failure(bad); }
     if (!HA::encoders(x, &e0, &e1, &mount)) return failure("no encoder reading");
@@ -3564,7 +3596,7 @@ QJsonObject cmdAutorun(const Parsed& p, const Cmd& c)
     if (runActive()) return idle("a run or track session is in progress (run_state.json)");
     // launch the supervisor, detached, logging to its own file
     QProcess run; run.setProgram(QCoreApplication::applicationFilePath());
-    run.setArguments({"run", "--unattended", "--iso", str(p, "iso", "800"), "--max-exposure", str(p, "max-exposure", "20"), "--not-before", str(p, "start-after", "dusk"), "--sky-ref", str(p, "sky-ref", "30"), "--port", QString::number(g_port)});
+    run.setArguments({"run", "--unattended", "--iso", str(p, "iso", "800"), "--max-exposure", str(p, "max-exposure", "20"), "--not-before", str(p, "start-after", "dusk"), "--sky-ref", str(p, "sky-ref", "0"), "--port", QString::number(g_port)});
     if (!p.v.contains("no-mail")) run.setArguments(run.arguments() << "--mail");
     if (p.v.contains("stop-for-rain")) run.setArguments(run.arguments() << "--stop-for-rain");
     run.setStandardOutputFile(originDataDir() + "/autorun_" + QString(night).remove('-') + ".log", QIODevice::Append);

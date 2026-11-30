@@ -20,7 +20,8 @@ AltAz altAz(const Equatorial& eq, const Site& site, const QDateTime& utc);      
 Equatorial sunPosition(const QDateTime& utc);                     // J2000; JPL DE440 through CSPICE when Ephemeris is active, else a low-precision series
 Equatorial moonPosition(const QDateTime& utc);                    // J2000, geocentric
 double moonDistanceKm(const QDateTime& utc);
-Equatorial precess(const Equatorial& eq, double jdFrom, double jdTo);   // mean equator and equinox of jdFrom -> of jdTo (IAU 1976)
+Equatorial precess(const Equatorial& eq, double jdFrom, double jdTo);
+Equatorial altAzToJ2000(double altDeg, double azDeg, const Site& site, const QDateTime& utc);   // the inverse of altAz (refraction ignored)   // mean equator and equinox of jdFrom -> of jdTo (IAU 1976)
 double moonAltitude(const Site& site, const QDateTime& utc);       // topocentric (parallax applied)
 double moonIllumination(const QDateTime& utc);                    // 0..1
 double separationDeg(const Equatorial& a, const Equatorial& b);

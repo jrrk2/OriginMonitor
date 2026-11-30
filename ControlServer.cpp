@@ -881,33 +881,33 @@ QJsonObject ControlServer::handleUncached(const QJsonObject& req)
     // Sidereal tracking on or off: {"enabled": false}. Mount/EnableTracking {"Value": bool} (found 12 Nov 2026 on firmware 1.5.6286: StopTracking is an
     // "Unknown command", EnableTracking answers -801 to any other parameter name). An initialisation leaves the firmware tracking, which moves the encoders under
     // the host's rate moves and solves; hostalign calibrate/goto switch it off first. Rate moves do not turn it back on.
-    // Absolute alt/az goto in the firmware's frame (Mount/GotoAltAzm, radians): {"alt_deg", "az_deg", "wait": true, "timeout": 120, "keep_tracking": false}.
-    // Needs the firmware initialised (a fake initialisation will do: its frame is then the encoders plus two constants). A goto leaves the mount tracking, so
-    // tracking is switched off when it ends (EnableTracking Value false) unless keep_tracking. With "wait": false it returns after the acknowledgement and the
-    // caller polls IsGotoOver (hostalign does, to keep its cable count through the move).
+    // Alt/az goto: {"alt_deg", "az_deg", "wait": true, "timeout": 120}. Mount/GotoAltAzm is no longer sent (2026-11-30): its tracking-off afterwards outlived a
+    // sky reference hop on 2026-11-29 and the rest of the night trailed. The position is converted to J2000 RA/Dec for now, with the firmware's own site
+    // (Latitude/Longitude from the mount, so that its alt/az frame is the one that comes back; the request's lat_deg/lon_deg or Cambridge if it has none),
+    // and sent as GotoRaDec, which leaves the mount tracking. Needs the firmware initialised (a fake initialisation will do). A caller that wants tracking
+    // off afterwards says so with the "tracking" command. With "wait": false it returns after the acknowledgement and the caller polls IsGotoOver.
     if (cmd == "goto_altaz") {
         if (!m_backend->isConnected()) return fail("not connected");
         if (m_seq->active()) return fail("a sequence is running; stop it first");
         if (!req.contains("alt_deg") || !req.contains("az_deg")) return fail("need 'alt_deg' and 'az_deg'");
         const double alt = req["alt_deg"].toDouble(), az = std::fmod(std::fmod(req["az_deg"].toDouble(), 360.0) + 360.0, 360.0);
         if (alt < -5 || alt > 89) return fail("alt_deg must be -5..89 (the firmware's frame)");
-        m_backend->sendCommand("GotoAltAzm", "Mount", QJsonObject{{"Alt", alt * M_PI / 180.0}, {"Azm", az * M_PI / 180.0}});
-        const QJsonObject ack = waitResponse(m_backend->lastSequenceId(), 5000);
-        if (ack.isEmpty()) return fail("no acknowledgement from GotoAltAzm");
-        if (ack["ErrorCode"].toInt() != 0) return fail("GotoAltAzm rejected: " + ack["ErrorMessage"].toString());
-        if (!req["wait"].toBool(true)) return QJsonObject{{"ok", true}, {"waiting", false}};
-        QElapsedTimer t; t.start(); bool started = false; QJsonObject cur;
-        while (t.elapsed() < req["timeout"].toInt(120) * 1000) {
-            QEventLoop loop; QTimer::singleShot(500, &loop, &QEventLoop::quit); loop.exec();
-            cur = queryMount(3000);
-            if (cur.isEmpty()) continue;
-            if (!cur["IsGotoOver"].toBool()) started = true;
-            if ((started || t.elapsed() > 8000) && cur["IsGotoOver"].toBool()) {
-                if (!req["keep_tracking"].toBool(false)) { m_backend->sendCommand("EnableTracking", "Mount", QJsonObject{{"Value", false}}); waitResponse(m_backend->lastSequenceId(), 5000); }
-                return QJsonObject{{"ok", true}, {"mount", cur}, {"elapsed_ms", (int)t.elapsed()}};
-            }
+        const QJsonObject m = queryMount(3000);
+        Astro::Site site{req["lat_deg"].toDouble(52.2054), req["lon_deg"].toDouble(0.1218)};
+        if (m.contains("Latitude") && m.contains("Longitude") && (m["Latitude"].toDouble() != 0 || m["Longitude"].toDouble() != 0))
+            site = Astro::Site{m["Latitude"].toDouble() * 180.0 / M_PI, m["Longitude"].toDouble() * 180.0 / M_PI};
+        const Astro::Equatorial eq = Astro::altAzToJ2000(alt, az, site, QDateTime::currentDateTimeUtc());
+        const QJsonObject conv{{"ra_hours", eq.raHours}, {"dec_deg", eq.decDeg}, {"site_lat_deg", site.latDeg}, {"site_lon_deg", site.lonDeg}};
+        if (!req["wait"].toBool(true)) {
+            m_backend->gotoPosition(eq.raHours, eq.decDeg);
+            const QJsonObject ack = waitResponse(m_backend->lastSequenceId(), 5000);
+            if (ack.isEmpty()) return fail("no acknowledgement from GotoRaDec");
+            if (ack["ErrorCode"].toInt() != 0) return fail("GotoRaDec rejected: " + ack["ErrorMessage"].toString());
+            return QJsonObject{{"ok", true}, {"waiting", false}, {"converted", conv}};
         }
-        return QJsonObject{{"ok", false}, {"error", "GotoAltAzm did not complete"}, {"mount", cur}};
+        QJsonObject r = doGoto(QJsonObject{{"ra_hours", eq.raHours}, {"dec_deg", eq.decDeg}, {"timeout", req["timeout"].toInt(120)}});
+        r["converted"] = conv;
+        return r;
     }
     if (cmd == "tracking") {
         if (!m_backend->isConnected()) return fail("not connected");
