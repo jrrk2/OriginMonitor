@@ -2638,7 +2638,11 @@ QJsonObject cmdSurvey(const Parsed& p, const Cmd& c)
         QJsonObject r = rv.toObject();
         if (r.contains("sky_rate")) {
             const double ratio = ref > 0 ? r["sky_rate"].toDouble() / ref : 1.0; r["ratio_to_median"] = std::round(ratio * 100) / 100;
-            QString why; if (ratio < 0.35) why = "much darker than the other samples"; else if (r["spread"].toDouble() > 0.6) why = "frame far from uniform (silhouette)";
+            // the uniformity test needs a bright twilight sky: spread is (p95 - p5) / median above black, and on a dark sky the median is a few hundred ADU, so read noise and stars alone
+            // put every frame over 0.6. The survey can only start at Sun -12 (the slew guard), and on 2026-12-11 it called all 28 places "silhouette", near-zenith frames with 300 stars
+            // included, which went into the obstruction map. Below 2000 ADU of sky only "much darker than the others" counts.
+            const double skyAdu = r["median_adu"].toDouble() - 4985;
+            QString why; if (ratio < 0.35) why = "much darker than the other samples"; else if (skyAdu >= 2000 && r["spread"].toDouble() > 0.6) why = "frame far from uniform (silhouette)";
             r["obstructed"] = !why.isEmpty(); if (!why.isEmpty()) { r["why"] = why; ++blocked; }
             call("sky_note", {{"az", r["az"]}, {"alt", r["alt"]}, {"obstructed", !why.isEmpty()}}, 10000);
         }

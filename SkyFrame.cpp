@@ -1,4 +1,5 @@
 #include "SkyFrame.hpp"
+#include "DataDir.hpp"
 
 #include <QFile>
 #include <QList>
@@ -43,7 +44,7 @@ double medianOf(std::vector<float>& v)
     return v[v.size() / 2];
 }
 
-// $ORIGIN_DARK_CAL: tools/dark_calibration.py's file from the camera's factory darks (mirrored to our readout): plane 1 a hot-pixel mask, plane 2 the
+// $ORIGIN_DARK_CAL (default <data dir>/calibration/dark_cal.fits, "off" to disable): tools/dark_calibration.py's file from the camera's factory darks (mirrored to our readout): plane 1 a hot-pixel mask, plane 2 the
 // amp glow in ADU per ISO.s (a corner glow, +200 ADU at ISO 800 x 8 s at 24 C). Hot pixels are replaced by the mean of their same-colour neighbours
 // that are not hot; the glow, times ISO x exposure x $ORIGIN_GLOW_SCALE (default 1), is subtracted. Empty when unset or unreadable.
 struct DarkCal { int w = 0, h = 0; std::vector<unsigned char> hot; std::vector<float> glow; };
@@ -52,8 +53,12 @@ const DarkCal& darkCal()
     static DarkCal c; static bool tried = false;
     if (tried) return c;
     tried = true;
-    QFile f(qEnvironmentVariable("ORIGIN_DARK_CAL"));
-    if (f.fileName().isEmpty() || !f.open(QIODevice::ReadOnly)) return c;
+    // on by default since 2026-12-12: <data dir>/calibration/dark_cal.fits when the variable is unset ("off" or "" turns it off). Without it the warm sensels, fixed on the
+    // sensor while the field drifts and turns, left coloured streaks all over a stack (15 Horsehead frames, 18 s); with it they are gone and the stack is otherwise the same.
+    const QString path = qEnvironmentVariableIsSet("ORIGIN_DARK_CAL") ? qEnvironmentVariable("ORIGIN_DARK_CAL") : originDataDir() + "/calibration/dark_cal.fits";
+    if (path.isEmpty() || path == "off") return c;
+    QFile f(path);
+    if (!f.open(QIODevice::ReadOnly)) return c;
     const QByteArray b = f.readAll(); int n1 = 0, n2 = 0, n3 = 0, bitpix = 0; qsizetype pos = 0; bool end = false;
     for (; pos + 80 <= b.size() && !end; pos += 80) {
         const QByteArray card = b.mid(pos, 80), key = card.left(8).trimmed(), val = card.mid(10, 20).trimmed();
