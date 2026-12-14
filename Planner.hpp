@@ -29,6 +29,8 @@ struct Options {
     QVector<Weather::Hour> weather;               // hourly forecast; empty = ignore the weather
     double minQuality = 0.5;                      // hours forecast below this (see Weather::quality) are treated as unobservable
     QStringList skip;                             // catalogue ids ("M27") left out of the plan and the backups tonight; findTarget ignores it (an explicit request wins)
+    QStringList planets = {"mercury", "venus", "mars", "jupiter", "saturn"};   ///< planets for the twilight windows (see twilightPlanets); empty = none
+    double planetSunHigh = -6, planetSunLow = -12;   ///< the twilight window for planets: Sun between these (nautical twilight); the deep-sky plan keeps the dark
 };
 
 /// Whole-night plan as JSON: {ok, night, dark_start, dark_end, moon_illumination, horizon, plan[], targets[]} with ISO-8601 UTC times.
@@ -36,8 +38,15 @@ struct Options {
 /// Directory of earlier nights' live stacks: targets with a stack there are demoted (the more recent, the more), unseen ones promoted. Empty = no preference.
 void setStacksDir(const QString& dir);
 /// Priority added to named targets ("M1" -> 5), applied on top of the novelty preference; the planner already keeps a target out of the plan while it is below the horizon profile or a learned obstruction.
-void setBoosts(const QMap<QString, int>& boosts);
+/// maxMoon: per target, the boost counts only at times when the Moon is down or at most that fraction lit (absent = always).
+void setBoosts(const QMap<QString, int>& boosts, const QMap<QString, double>& maxMoon = {});
 QJsonObject schedule(const Options& o);
+
+/// Planets in the evening and morning twilight windows (Sun between planetSunHigh and planetSunLow, nautical twilight by default): for each window
+/// {start, end, planets:[{name, from, to, alt_from, alt_to, max_alt, az_from, az_to, sun_sep_deg, diameter_arcsec}]} with each planet listed while it is above the horizon
+/// profile (at least 20 deg, goto-body's floor) and 10 deg or more from the Sun, in shooting order (the one that leaves first goes first). Needs SPICE.
+/// schedule() includes it as "twilight_planets".
+QJsonObject twilightPlanets(const Options& o);
 
 /// Human-readable table of the same thing.
 QString scheduleText(const QJsonObject& s, int top);
