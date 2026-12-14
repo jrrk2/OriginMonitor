@@ -147,4 +147,14 @@ bool bodyPosition(const QString& name, const Site& site, const QDateTime& utc, B
     return true;
 }
 
+Equatorial altAzToJ2000(double altDeg, double azDeg, const Site& site, const QDateTime& utc)
+{
+    const double r = M_PI / 180.0, a = altDeg * r, A = azDeg * r, phi = site.latDeg * r;
+    const double sinDec = std::sin(a) * std::sin(phi) + std::cos(a) * std::cos(phi) * std::cos(A), dec = std::asin(std::clamp(sinDec, -1.0, 1.0));
+    const double H = std::atan2(-std::sin(A) * std::cos(a), std::sin(a) * std::cos(phi) - std::cos(a) * std::sin(phi) * std::cos(A));
+    const double jd = julianDate(utc);
+    double ra = std::fmod(lstDegrees(jd, site.lonDeg) - H / r + 720.0, 360.0);
+    return precess({ra / 15.0, dec / r}, jd, 2451545.0);
+}
+
 }   // namespace Astro

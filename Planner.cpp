@@ -33,9 +33,10 @@ const QHash<QString, int>& priorities()
     return p;
 }
 
-struct Target { QString name, key, type, seen; double ra = 0, dec = 0, size = 0; int prio = 3; double faint = 0.5; bool boosted = false, narrowband = false; };   // faint: 0 = bright (high surface brightness: clusters, compact nebulae), 1 = faint (extended nebulae)
+struct Target { QString name, key, type, seen; double ra = 0, dec = 0, size = 0; int prio = 3, colour = 0, boost = 0; double faint = 0.5, boostMoon = 1.0; bool boosted = false, narrowband = false, cluster = false; };   // faint: 0 = bright (high surface brightness: clusters, compact nebulae), 1 = faint (extended nebulae)
 
 QMap<QString, int> g_boost;   // catalogue id -> priority added (the user's wish list, e.g. M1 +5)
+QMap<QString, double> g_boostMoon;   // catalogue id -> the boost counts only while the Moon is down or at most this fraction lit (1 = always)
 QString g_stacksDir;          // where the live stacks of earlier nights are kept; empty = no novelty preference
 
 // "M31", "NGC 6992 Eastern Veil", "NGC6992_Veil" -> the catalogue id ("M31", "NGC6992"); the Veil's two halves share one id
@@ -55,7 +56,7 @@ void applyNovelty(QList<Target>& targets)
 {
     static const QRegularExpression copy("_final_|backup|_\\d{8}_\\d{6}$", QRegularExpression::CaseInsensitiveOption);
     QHash<QString, QDateTime> last; QHash<QString, double> covered;
-    if (g_stacksDir.isEmpty()) { for (Target& t : targets) { const QString id = catalogId(t.key.isEmpty() ? t.name : t.key); if (g_boost.contains(id)) { t.prio += g_boost[id]; t.boosted = true; } } return; }
+    if (g_stacksDir.isEmpty()) { for (Target& t : targets) { const QString id = catalogId(t.key.isEmpty() ? t.name : t.key); if (g_boost.contains(id)) { t.prio += g_boost[id]; t.boost = g_boost[id]; t.boostMoon = g_boostMoon.value(id, 1.0); t.boosted = true; } } return; }
     for (const QFileInfo& d : QDir(g_stacksDir).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
         const QString id = catalogId(d.fileName()); if (id.isEmpty() || copy.match(d.fileName()).hasMatch()) continue;
         // state.bin: magic, width, height, frames as 32-bit ints, [LST2+: reference ISO] [LST3: filter length, filter], then the total exposure as a double
@@ -75,7 +76,7 @@ void applyNovelty(QList<Target>& targets)
     const QDateTime now = QDateTime::currentDateTime();
     for (Target& t : targets) {
         const QString id = catalogId(t.key.isEmpty() ? t.name : t.key);
-        if (g_boost.contains(id)) { t.prio += g_boost[id]; t.boosted = true; }   // the user's own priority boost: it wins whenever the target is observable (and the Moon does not adjust it)
+        if (g_boost.contains(id)) { t.prio += g_boost[id]; t.boost = g_boost[id]; t.boostMoon = g_boostMoon.value(id, 1.0); t.boosted = true; }   // the user's own priority boost: it wins whenever the target is observable (and the Moon does not adjust it)
         if (id.isEmpty() || !last.contains(id)) { t.prio += 4; t.seen = "new"; continue; }
         const double need = 900.0 + 2700.0 * std::clamp(t.faint, 0.0, 1.0);
         if (covered[id] < need) { t.prio += 4; t.seen = QString("%1 of %2 min").arg(covered[id] / 60, 0, 'f', 0).arg(need / 60, 0, 'f', 0); continue; }   // under-covered counts as new
@@ -113,6 +114,38 @@ void applyFilter(QList<Target>& targets)
         for (const QString& part : (t.key.isEmpty() ? t.name : t.key).split(" + ")) emission = emission || emissionTarget(catalogId(part));
         if (t.boosted || emission) continue;
         t.prio = std::max(1, t.prio - kFilterPenalty); t.seen += t.seen.isEmpty() ? "no emission (filter)" : "; no emission (filter)";
+    }
+}
+
+// Colour: the user prefers colourful targets. A score per object, from what it shows in our Clear and tri-band frames:
+//   3 vivid: emission (H-alpha red), reflection (blue), planetaries (OIII teal), supernova remnants, and the mixed regions (Orion, Trifid, Horsehead/Flame)
+//   2 colourful galaxies: spirals with pink H II regions, blue arms and brown dust lanes, and the starburst M82
+//   1 coloured star fields: open clusters with red or orange giants among the blue (Double Cluster, Owl Cluster)
+//   0 the rest: globulars, ellipticals, most open clusters (white or grey)
+// The priority gains the score times the weight in ~/.config/origin/colour_preference (default 1; 0 turns it off, 2 doubles it). Boosted targets are left alone.
+// A pair ("M81 + M82") takes its most colourful part.
+int colourScore(const QString& id)
+{
+    static const QHash<QString, int> s = {
+        {"M1", 3}, {"M8", 3}, {"M16", 3}, {"M17", 3}, {"M20", 3}, {"M27", 3}, {"M42", 3}, {"M43", 3}, {"M45", 3}, {"M57", 3}, {"M76", 3}, {"M78", 3}, {"M97", 3},
+        {"NGC7000", 3}, {"IC5070", 3}, {"VEIL", 3}, {"IC1805", 3}, {"IC1848", 3}, {"NGC281", 3}, {"IC1396", 3}, {"NGC7380", 3}, {"NGC7293", 3}, {"NGC1499", 3},
+        {"NGC2244", 3}, {"NGC7662", 3}, {"NGC7822", 3}, {"NGC6888", 3}, {"NGC2264", 3}, {"IC434", 3}, {"NGC1333", 3},
+        {"M31", 2}, {"M33", 2}, {"M51", 2}, {"M81", 2}, {"M82", 2}, {"M83", 2}, {"M101", 2}, {"M106", 2}, {"NGC6946", 2}, {"NGC253", 2}, {"M74", 2}, {"M63", 2},
+        {"NGC869", 1}, {"NGC457", 1}};
+    return s.value(id, 0);
+}
+double colourWeight()
+{
+    QFile f(QDir::homePath() + "/.config/origin/colour_preference"); bool ok = false;
+    const double w = f.open(QIODevice::ReadOnly) ? f.readAll().trimmed().toDouble(&ok) : 1.0;
+    return ok ? std::clamp(w, 0.0, 5.0) : 1.0;
+}
+void applyColour(QList<Target>& targets)
+{
+    const double w = colourWeight();
+    for (Target& t : targets) {
+        for (const QString& part : (t.key.isEmpty() ? t.name : t.key).split(" + ")) t.colour = std::max(t.colour, colourScore(catalogId(part)));
+        if (!t.boosted && w > 0) t.prio += int(std::lround(w * t.colour));
     }
 }
 
@@ -156,6 +189,9 @@ QList<Target> loadTargets()
         Target t; t.key = m.name; t.name = m.name + (m.common_name.isEmpty() ? "" : " " + m.common_name);
         t.ra = m.sky_position.ra_deg / 15.0; t.dec = m.sky_position.dec_deg; t.size = m.size_arcmin.width();
         t.prio = priorities().value(m.name, 3); t.type = "MESSIER";
+        // star clusters get shorter blocks (Options::clusterBlockMin); not the Pleiades, whose faint reflection nebulosity wants the full time
+        t.cluster = (m.object_type == MessierObjectType::OPEN_CLUSTER || m.object_type == MessierObjectType::GLOBULAR_CLUSTER || m.object_type == MessierObjectType::ASTERISM
+                     || m.object_type == MessierObjectType::DOUBLE_STAR) && m.name != "M45";
         t.faint = faintness(integratedMagnitudes().value(m.name, 99.0), m.size_arcmin.width(), m.size_arcmin.height());
         out.append(t);
     }
@@ -172,10 +208,12 @@ QList<Target> loadTargets()
         {"NGC 7331 + Stephan Quintet", 22.62, 34.4, 10, 5, 0.7}, {"NGC 6946 Fireworks Galaxy", 20.58, 60.15, 11, 5, 0.7}, {"NGC 4565 Needle Galaxy", 12.6, 25.99, 16, 4, 0.6},
         {"NGC 2264 Cone/Christmas Tree", 6.68, 9.9, 60, 6, 0.8}, {"M81 + M82", 9.9286, 69.3725, 60, 7, 0.6}, {"Mel 20 Alpha Persei Cluster", 3.4, 49.0, 300, 4, 0.0},
         {"IC 434 Horsehead / NGC 2024 Flame", 5.6833, -2.4, 90, 8, 0.9}, {"NGC 1333", 3.4, 31.4, 10, 4, 0.6}, {"NGC 7789 Caroline's Rose", 23.95, 56.7, 15, 4, 0.0}};
-    for (const E& e : extras) { Target t; t.name = t.key = e.n; t.ra = e.ra; t.dec = e.dec; t.size = e.size; t.prio = e.p; t.faint = e.f; t.type = "EXTRA"; out.append(t); }
+    for (const E& e : extras) { Target t; t.name = t.key = e.n; t.ra = e.ra; t.dec = e.dec; t.size = e.size; t.prio = e.p; t.faint = e.f; t.type = "EXTRA";
+        t.cluster = t.name.contains("Cluster") || t.name.startsWith("NGC 7789"); out.append(t); }
     applyNovelty(out);
     applyFilter(out);
     applySize(out);
+    applyColour(out);
     return out;
 }
 
@@ -195,14 +233,8 @@ public:
         QFile m(skyMap);
         if (!skyMap.isEmpty() && m.open(QIODevice::ReadOnly)) {
             const QJsonObject bins = QJsonDocument::fromJson(m.readAll()).object()["bins"].toObject();
-            {   // glare from neighbours' lights: bins whose clear-sky background is far above the typical bin (see SkyMonitor::obstructionMap) are avoided like obstructions
-                QList<double> means; QList<QPair<QString, double>> all;
-                for (auto it = bins.begin(); it != bins.end(); ++it) { const QJsonObject b = it.value().toObject(); const int n = b["ex_n"].toInt(); if (n >= 5) { const double mm = b["ex_sum"].toDouble() / n; means << mm; all.append({it.key(), mm}); } }
-                if (means.size() >= 4) {
-                    std::sort(means.begin(), means.end()); const double med = means[means.size() / 2];
-                    for (const auto& e : all) if (e.second >= std::max(1.6 * med, med + 0.4)) { const QStringList p = e.first.split('_'); if (p.size() == 2 && p[1].toInt() < 60) m_bins.append({p[0].toInt(), p[1].toInt()}); }
-                }
-            }
+            // glare from neighbours' lights, confirmed on two nights (Planner::glareMap), is avoided like an obstruction
+            for (const Glare::Bin& g : Glare::map(bins).bins) if (g.glare && g.alt < 60) m_glare.append({g.az, g.alt});
             for (auto it = bins.begin(); it != bins.end(); ++it) {
                 const QJsonObject b = it.value().toObject();
                 if (b["good"].toInt() == 0 && b["bad"].toInt() >= 3 && b["bad_dates"].toArray().size() >= 2) {
@@ -213,8 +245,8 @@ public:
         }
     }
     bool hasFile() const { return !m_pts.isEmpty(); }
-    int learnedBins() const { return m_bins.size(); }
-    double minAlt(double az) const
+    int learnedBins() const { return m_bins.size() + m_glare.size(); }
+    double minAlt(double az, bool ignoreGlare = false) const      // ignoreGlare: a target the user boosted braves the bright bins (the Helix low in the town's glow); obstructions still count
     {
         az = std::fmod(az, 360.0); if (az < 0) az += 360.0;
         double h = m_flat;
@@ -229,12 +261,13 @@ public:
                 if (az >= p[i].first && az <= p[i + 1].first) { const double d = p[i + 1].first - p[i].first; h = d > 0 ? p[i].second + (p[i + 1].second - p[i].second) * (az - p[i].first) / d : p[i].second; break; }
         }
         for (const auto& b : m_bins) if (az >= b.first && az < b.first + 10) h = std::max(h, double(b.second) + 5);   // an obstructed bin blocks up to its top edge
+        if (!ignoreGlare) for (const auto& b : m_glare) if (az >= b.first && az < b.first + 10) h = std::max(h, double(b.second) + 5);
         return h;
     }
 private:
     double m_flat;
     QList<QPair<double, double>> m_pts;
-    QList<QPair<int, int>> m_bins;
+    QList<QPair<int, int>> m_bins, m_glare;                 // obstructed bins; glare bins (avoided unless the target is boosted)
 };
 
 // How well the Moon suits a target over steps [i, i+m): faint targets want a dark sky, bright ones can take the glow (and should use it, leaving the dark hours of a new moon to the faint ones).
@@ -255,8 +288,19 @@ double moonAdjust(const struct Target& t, const QVector<double>& glow, int i, in
     return kMoonWeight * (moonFit(t.faint, glow, i, m) - 0.5);          // full weight even under the nebula filter: faint nebulae still suffer at full moon
 }
 
+// share of the steps i .. i+m-1 at which a flag holds
+double shareOf(const QVector<bool>& v, int i, int m) { int c = 0, k = 0; for (int j = i; j < i + m && j < v.size(); ++j, ++k) c += v[j] ? 1 : 0; return k ? double(c) / k : 0; }
+double meanOf(const QVector<double>& v, int i, int m) { double s = 0; int k = 0; for (int j = i; j < i + m && j < v.size(); ++j, ++k) s += v[j]; return k ? s / k : 0; }
+
 struct Row {
-    Target t; QVector<bool> ok; QVector<double> alt, az, glow; int i0 = 0, i1 = 0, peak = 0; double mins = 0, score = 0;
+    Target t; QVector<bool> ok, boostOn; QVector<double> alt, az, glow; int i0 = 0, i1 = 0, peak = 0; double mins = 0, score = 0;
+    // the priority of a block i .. i+m-1. A boost with "max_moon" counts only while the Moon is down or at most that fraction lit (most of the block); outside it the
+    // target is an ordinary one, Moon adjustment included, so a dark-sky target is not spent under the Moon (2026-12-17: the Horsehead's only dark hours follow moonset)
+    double prio(int i, int m) const {
+        if (t.boosted && t.boostMoon < 1.0 && shareOf(boostOn, i, m) < 0.75) { Target u = t; u.boosted = false; return t.prio - t.boost + moonAdjust(u, glow, i, m); }
+        return t.prio + moonAdjust(t, glow, i, m);
+    }
+    bool darkSky() const { return t.faint >= 0.8 || (t.boosted && t.boostMoon < 1.0); }   // worth holding back for the Moon to set
 };
 
 QString iso(const QDateTime& t) { return t.toUTC().toString("yyyy-MM-ddTHH:mm:ssZ"); }
@@ -293,7 +337,13 @@ QDate currentNightDate(const QString& timeZone)
 
 QString catalogueId(const QString& s) { return catalogId(s); }
 void setStacksDir(const QString& dir) { g_stacksDir = dir; }
-void setBoosts(const QMap<QString, int>& boosts) { g_boost.clear(); for (auto it = boosts.begin(); it != boosts.end(); ++it) g_boost[catalogId(it.key()).isEmpty() ? it.key().toUpper() : catalogId(it.key())] = it.value(); }
+void setBoosts(const QMap<QString, int>& boosts, const QMap<QString, double>& maxMoon)
+{
+    auto id = [](const QString& k) { return catalogId(k).isEmpty() ? k.toUpper() : catalogId(k); };
+    g_boost.clear(); g_boostMoon.clear();
+    for (auto it = boosts.begin(); it != boosts.end(); ++it) g_boost[id(it.key())] = it.value();
+    for (auto it = maxMoon.begin(); it != maxMoon.end(); ++it) g_boostMoon[id(it.key())] = it.value();
+}
 
 QJsonObject schedule(const Options& o)
 {
@@ -323,7 +373,7 @@ QJsonObject schedule(const Options& o)
     QList<Row> rows;
     for (const Target& tg : loadTargets()) {
         if (!o.skip.isEmpty() && o.skip.contains(catalogId(tg.key.isEmpty() ? tg.name : tg.key))) continue;     // the user's "not tonight"
-        Row r; r.t = tg; r.ok.resize(n); r.alt.resize(n); r.az.resize(n); r.glow.resize(n);
+        Row r; r.t = tg; r.ok.resize(n); r.boostOn.resize(n); r.alt.resize(n); r.az.resize(n); r.glow.resize(n);
         bool any = false;
         for (int i = 0; i < n; ++i) {
             const Astro::AltAz aa = Astro::altAz({tg.ra, tg.dec}, o.site, times[i]);
@@ -332,7 +382,8 @@ QJsonObject schedule(const Options& o)
             // sky brightening by the Moon on this target: illumination, how high the Moon is, and how close it is to the target (0 none .. 1 strong)
             // a bright Moon lights the whole sky: full strength once it is 30 deg up, wherever the target is; closeness adds the rest (x0.7 at 90 deg or more, x1 next to it)
             r.glow[i] = std::clamp(illum[i] * std::min(1.0, std::max(0.0, std::sin(moonAlt[i] * kPi / 180)) / 0.5) * (1.0 - 0.3 * std::min(sep, 90.0) / 90.0), 0.0, 1.0);
-            r.ok[i] = dark[i] && aa.alt > hz.minAlt(aa.az) && (sep > o.moonSep || moonAlt[i] < -2) && wq[i] >= o.minQuality;
+            r.boostOn[i] = moonAlt[i] < -2 || illum[i] <= tg.boostMoon;
+            r.ok[i] = dark[i] && aa.alt > hz.minAlt(aa.az, tg.boosted) && (sep > o.moonSep || moonAlt[i] < -2) && wq[i] >= o.minQuality;
             any |= r.ok[i];
         }
         if (!any) continue;
@@ -340,10 +391,10 @@ QJsonObject schedule(const Options& o)
         for (int i = 0; i < n; ++i) {
             if (r.ok[i]) { if (cur == 0) s = i; ++cur; if (cur > bestN) { bestN = cur; bestS = s; bestE = i; } } else cur = 0;
         }
-        if (bestN * o.stepMin < o.minBlockMin) continue;
+        if (bestN * o.stepMin < (tg.cluster ? std::min(o.minBlockMin, o.clusterBlockMin) : o.minBlockMin)) continue;
         r.i0 = bestS; r.i1 = bestE; r.mins = bestN * o.stepMin;
         r.peak = bestS; for (int i = bestS; i <= bestE; ++i) if (r.alt[i] > r.alt[r.peak]) r.peak = i;
-        r.score = (tg.prio + moonAdjust(tg, r.glow, bestS, bestE - bestS + 1)) * std::min(1.0, r.mins / 180) * (0.6 + 0.4 * std::min(1.0, r.alt[r.peak] / 60));
+        r.score = r.prio(bestS, bestE - bestS + 1) * std::min(1.0, r.mins / 180) * (0.6 + 0.4 * std::min(1.0, r.alt[r.peak] / 60));
         rows.append(r);
     }
     std::stable_sort(rows.begin(), rows.end(), [](const Row& a, const Row& b) { return a.score > b.score; });
@@ -358,18 +409,29 @@ QJsonObject schedule(const Options& o)
             const Row& r = rows[k];
             if (used.contains(r.t.key) || !r.ok[i]) continue;
             int run = 0; while (i + run < n && r.ok[i + run]) ++run;
-            if (run < need) continue;
-            const int m = std::min(run, cap); double mean = 0; for (int j = 0; j < m; ++j) mean += r.alt[i + j]; mean /= m;
-            const double v = (r.t.prio + moonAdjust(r.t, r.glow, i, m)) * (0.5 + 0.5 * std::min(1.0, mean / 60)) + (run <= 1.5 * cap ? 2 : 0);
+            const int capR = r.t.cluster ? std::max(1, std::min(cap, int(o.clusterBlockMin / o.stepMin))) : cap, needR = std::min(need, capR);
+            if (run < needR) continue;
+            const int m = std::min(run, capR); double mean = 0; for (int j = 0; j < m; ++j) mean += r.alt[i + j]; mean /= m;
+            // a dark-sky target under the Moon now waits when a Moon-free block of it comes later tonight: each target is planned once, and spending it in moonlight
+            // threw away the dark hours after moonset
+            if (r.darkSky() && meanOf(r.glow, i, m) > 0.02) {
+                bool later = false;
+                for (int j = i + 1; j + needR - 1 <= d.last() && !later; ++j) {
+                    int run2 = 0; while (j + run2 < n && r.ok[j + run2] && r.glow[j + run2] <= 0.02) ++run2;
+                    later = run2 >= needR;
+                }
+                if (later) continue;
+            }
+            const double v = r.prio(i, m) * (0.5 + 0.5 * std::min(1.0, mean / 60)) + (run <= 1.5 * capR ? 2 : 0);
             if (bestRow < 0 || v > bestV) { bestV = v; bestRow = k; bestRun = run; }
         }
         if (bestRow < 0) { ++i; continue; }
-        const int len = std::min(bestRun, cap);
+        const int len = std::min(bestRun, rows[bestRow].t.cluster ? std::max(1, std::min(cap, int(o.clusterBlockMin / o.stepMin))) : cap);
         plan.append({i, i + len - 1, bestRow}); used.insert(rows[bestRow].t.key); i += len;
     }
 
     auto info = [&](const Row& r) {
-        return QJsonObject{{"name", r.t.name}, {"key", r.t.key}, {"ra_hours", r.t.ra}, {"dec_deg", r.t.dec}, {"priority", r.t.prio}, {"novelty", r.t.seen}, {"size_arcmin", r.t.size}, {"faintness", std::round(r.t.faint * 100) / 100}, {"moon_fit", std::round(moonFit(r.t.faint, r.glow, r.i0, r.i1 - r.i0 + 1) * 100) / 100},
+        return QJsonObject{{"name", r.t.name}, {"key", r.t.key}, {"ra_hours", r.t.ra}, {"dec_deg", r.t.dec}, {"priority", r.t.prio}, {"novelty", r.t.seen}, {"size_arcmin", r.t.size}, {"faintness", std::round(r.t.faint * 100) / 100}, {"colour", r.t.colour}, {"moon_fit", std::round(moonFit(r.t.faint, r.glow, r.i0, r.i1 - r.i0 + 1) * 100) / 100},
                            {"window_start", iso(times[r.i0])}, {"window_end", iso(times[r.i1])}, {"peak", iso(times[r.peak])}, {"peak_alt", std::round(r.alt[r.peak] * 10) / 10},
                            {"peak_az", std::round(r.az[r.peak])}, {"minutes", r.mins}};
     };
@@ -425,7 +487,55 @@ QJsonObject schedule(const Options& o)
                        {"dark_start", iso(times[d.first()])}, {"dark_end", iso(times[d.last()])}, {"moon_illumination", std::round(illum[d.first()] * 100) / 100},
                        {"horizon", src + (hz.learnedBins() ? QString(" + %1 learned bins").arg(hz.learnedBins()) : QString())}, {"plan", planJ}, {"targets", targetsJ}};
     if (!wx.isEmpty()) result["weather"] = wx;
+    if (!o.planets.isEmpty()) result["twilight_planets"] = twilightPlanets(o);
     return result;
+}
+
+QJsonObject twilightPlanets(const Options& o)
+{
+    if (!Ephemeris::available()) return {{"ok", false}, {"error", "SPICE is not active: " + Ephemeris::description()}};
+    const QTimeZone zone(o.timeZone.toUtf8());
+    if (!zone.isValid()) return {{"ok", false}, {"error", "unknown timezone " + o.timeZone}};
+    const QDate day = o.date.isValid() ? o.date : currentNightDate(o.timeZone);
+    const Horizon hz(!o.horizonFile.isEmpty() && QFileInfo::exists(o.horizonFile) ? o.horizonFile : QString(), o.minAlt, o.skyMapFile);
+    const QDateTime t0 = QDateTime(day, QTime(14, 0), zone).toUTC();        // 14:00 to 10:00 next morning, minute by minute
+    const int n = 20 * 60;
+    QVector<double> sun(n); for (int i = 0; i < n; ++i) { const QDateTime t = t0.addSecs(60 * i); sun[i] = Astro::altAz(Astro::sunPosition(t), o.site, t).alt; }
+    const double hi = std::max(o.planetSunHigh, o.planetSunLow), lo = std::min(o.planetSunHigh, o.planetSunLow);
+    auto window = [&](bool evening) {
+        int s = -1, e = -1;
+        if (evening) { for (int i = 1; i < n && sun[i] > -30; ++i) if (sun[i] < sun[i - 1] && sun[i] <= hi && sun[i] >= lo) { if (s < 0) s = i; e = i; } else if (s >= 0) break; }
+        else { for (int i = n - 1; i > 0 && sun[i] > -30; --i) if (sun[i] > sun[i - 1] && sun[i] <= hi && sun[i] >= lo) { if (e < 0) e = i; s = i; } else if (e >= 0) break; }
+        QJsonObject w{{"sun_from", evening ? hi : lo}, {"sun_to", evening ? lo : hi}};
+        if (s < 0) { w["note"] = "the Sun does not pass through this range"; w["planets"] = QJsonArray(); return w; }
+        w["start"] = iso(t0.addSecs(60 * s)); w["end"] = iso(t0.addSecs(60 * e));
+        struct P { QJsonObject j; int last; };
+        QList<P> ps;
+        for (const QString& name : o.planets) {
+            int a = -1, b = -1; double altA = 0, altB = 0, azA = 0, azB = 0, maxAlt = -90, sep = 180, diam = 0;
+            for (int i = s; i <= e; ++i) {
+                const QDateTime t = t0.addSecs(60 * i);
+                Astro::BodyView v; if (!Astro::bodyPosition(name.toLower(), o.site, t, &v)) break;
+                const Astro::AltAz aa = Astro::altAz(v.eq, o.site, t);
+                const double sp = Astro::separationDeg(v.eq, Astro::sunPosition(t));
+                const bool ok = aa.alt > std::max(20.0, hz.minAlt(aa.az, true)) && sp >= 10;
+                if (!ok) { if (a >= 0) break; continue; }
+                if (a < 0) { a = i; altA = aa.alt; azA = aa.az; }
+                b = i; altB = aa.alt; azB = aa.az; maxAlt = std::max(maxAlt, aa.alt); sep = std::min(sep, sp);
+                static const QMap<QString, double> radiusKm{{"mercury", 2439.7}, {"venus", 6051.8}, {"mars", 3389.5}, {"jupiter", 69911}, {"saturn", 58232}, {"uranus", 25362}, {"neptune", 24622}};
+                diam = 2 * std::atan(radiusKm.value(name.toLower(), 0) / v.distKm) * 180 / kPi * 3600;
+            }
+            if (a < 0) continue;
+            ps.append({QJsonObject{{"name", name.toLower()}, {"from", iso(t0.addSecs(60 * a))}, {"to", iso(t0.addSecs(60 * b))}, {"minutes", b - a + 1},
+                                   {"alt_from", std::round(altA)}, {"alt_to", std::round(altB)}, {"max_alt", std::round(maxAlt)}, {"az_from", std::round(azA)}, {"az_to", std::round(azB)},
+                                   {"sun_sep_deg", std::round(sep)}, {"diameter_arcsec", std::round(diam * 10) / 10}}, b});
+        }
+        std::stable_sort(ps.begin(), ps.end(), [](const P& x, const P& y) { return x.last < y.last; });
+        QJsonArray arr; for (const P& p : ps) arr.append(p.j);
+        w["planets"] = arr;
+        return w;
+    };
+    return {{"ok", true}, {"dusk", window(true)}, {"dawn", window(false)}};
 }
 
 QString scheduleText(const QJsonObject& s, int top)
@@ -463,6 +573,22 @@ QString scheduleText(const QJsonObject& s, int top)
         if (!bs.isEmpty()) out += "            backups: " + bs.join("; ") + "\n";
     }
     if (s["plan"].toArray().isEmpty()) out += "  nothing observable for a useful block tonight\n";
+    const QJsonObject tp = s["twilight_planets"].toObject();
+    if (!tp.isEmpty()) {
+        out += "\nPlanets in twilight:\n";
+        if (!tp["ok"].toBool()) out += "  " + tp["error"].toString() + "\n";
+        for (const char* k : {"dusk", "dawn"}) {
+            const QJsonObject w = tp[k].toObject(); if (w.isEmpty()) continue;
+            out += QString("  %1 (Sun %2 to %3 deg)%4\n").arg(k).arg(w["sun_from"].toDouble()).arg(w["sun_to"].toDouble())
+                       .arg(w.contains("start") ? QString(": %1-%2").arg(hhmmUtc(w["start"].toString()), hhmmUtc(w["end"].toString())) : " - " + w["note"].toString());
+            for (const QJsonValue& v : w["planets"].toArray()) {
+                const QJsonObject p = v.toObject();
+                out += QString("    %1 %2-%3  alt %4->%5, az %6->%7  %8\"\n").arg(p["name"].toString(), -8).arg(hhmmUtc(p["from"].toString()), hhmmUtc(p["to"].toString()))
+                           .arg(p["alt_from"].toInt()).arg(p["alt_to"].toInt()).arg(p["az_from"].toInt()).arg(p["az_to"].toInt()).arg(p["diameter_arcsec"].toDouble(), 0, 'f', 1);
+            }
+            if (w.contains("start") && w["planets"].toArray().isEmpty()) out += "    none above the horizon\n";
+        }
+    }
     return out;
 }
 

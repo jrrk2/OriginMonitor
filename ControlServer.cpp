@@ -203,8 +203,18 @@ QJsonObject ControlServer::doGoto(const QJsonObject& req)
         cur = queryMount(3000);
         if (cur.isEmpty()) continue;
         if (!cur["IsGotoOver"].toBool()) started = true;
-        if ((started || t.elapsed() > 8000) && cur["IsGotoOver"].toBool())
-            return QJsonObject{{"ok", true}, {"mount", cur}, {"elapsed_ms", (int)t.elapsed()}};
+        if ((started || t.elapsed() > 8000) && cur["IsGotoOver"].toBool()) {
+            // GotoRaDec does not undo an earlier EnableTracking false (goto_altaz, the sky reference hop): on 2026-11-29 every target after 19:01 trailed at the
+            // sidereal rate, IsTracking false all night. An RA/Dec goto is always meant to track, so switch it on when the firmware left it off.
+            bool fixed = false;
+            if (!cur["IsTracking"].toBool(true)) {
+                m_backend->sendCommand("EnableTracking", "Mount", QJsonObject{{"Value", true}});
+                const QJsonObject ta = waitResponse(m_backend->lastSequenceId(), 5000);
+                fixed = !ta.isEmpty() && ta["ErrorCode"].toInt() == 0;
+                qInfo() << "goto: the mount was not tracking after GotoRaDec; EnableTracking true" << (fixed ? "ok" : "failed");
+            }
+            return QJsonObject{{"ok", true}, {"mount", cur}, {"elapsed_ms", (int)t.elapsed()}, {"tracking_restored", fixed}};
+        }
     }
     return QJsonObject{{"ok", false}, {"error", "goto did not complete"}, {"mount", cur}};
 }
@@ -462,14 +472,18 @@ QJsonObject ControlServer::doSolve(const QJsonObject& req)
         r["error"] = "not worth solving: " + fs["verdict"].toString() + (fs["why"].toString().isEmpty() ? QString() : " (" + fs["why"].toString() + ")"); return r;
     }
     QString idx = req["index_dir"].toString(); if (idx.isEmpty()) idx = qEnvironmentVariable("ORIGIN_INDEX_DIR", QDir::homePath() + "/astrometry_indices");
+    if (!QDir(idx).exists() && req["index_dir"].toString().isEmpty() && QDir("/usr/share/astrometry").exists()) idx = "/usr/share/astrometry";   // the distribution's index package
     if (!QDir(idx).exists()) return fail("index directory not found: " + idx + " (astrometry.net index files for 20-120 arcmin fields)");
-    QTemporaryDir tmp; if (!tmp.isValid()) return fail("no temporary directory");
+    // on the data disk, not /tmp: /tmp is a tmpfs with per-user quotas, and when other programs had filled ours (23 Nov 2026) every solve failed at the
+    // image conversion and came back as "no solution"
+    QDir().mkpath(originDataDir() + "/solve_tmp");
+    QTemporaryDir tmp(originDataDir() + "/solve_tmp/solve_XXXXXX"); if (!tmp.isValid()) return fail("no temporary directory under " + originDataDir() + "/solve_tmp");
     const int cpu = req["cpulimit"].toInt(60);
     QFile cfg(tmp.filePath("solve.cfg")); if (!cfg.open(QIODevice::WriteOnly)) return fail("cannot write solver config");
     cfg.write(QString("cpulimit %1\nadd_path %2\n%3autoindex\n").arg(cpu).arg(idx, QDir("/usr/share/astrometry").exists() ? "add_path /usr/share/astrometry\n" : "").toUtf8()); cfg.close();
     QProcess p; p.setProcessChannelMode(QProcess::MergedChannels);
     p.start("solve-field", {"--config", cfg.fileName(), "-z", QString::number(req["downsample"].toInt(2)), "--overwrite", "--no-plots", "--scale-units", "arcsecperpix",
-                            "--scale-low", QString::number(req["scale_low"].toDouble(1.3)), "--scale-high", QString::number(req["scale_high"].toDouble(3.2)), "-D", tmp.path(), file});
+                            "--scale-low", QString::number(req["scale_low"].toDouble(1.3)), "--scale-high", QString::number(req["scale_high"].toDouble(3.2)), "--temp-dir", tmp.path(), "-D", tmp.path(), file});
     if (!p.waitForStarted(5000)) return fail("cannot run solve-field (is astrometry.net installed?)");
     {   // wait on the event loop, not with waitForFinished: a blocked loop stops the websocket answering the telescope's pings and it hangs up
         QEventLoop loop; QTimer limit; limit.setSingleShot(true);
@@ -483,7 +497,16 @@ QJsonObject ControlServer::doSolve(const QJsonObject& req)
     const QRegularExpressionMatch c = QRegularExpression(R"(Field center: \(RA,Dec\) = \(([-\d.]+), ([-\d.]+)\) deg)").match(out);
     QJsonObject r{{"file", file}, {"stats", fs}};
     if (!snap.isEmpty()) r["snapshot"] = snap;
-    if (!c.hasMatch()) { r["ok"] = false; r["solved"] = false; r["error"] = "no solution (too few stars, cloud, or no matching index)"; return r; }
+    if (!c.hasMatch()) {
+        r["ok"] = false; r["solved"] = false;
+        // solve-field ran to the end without a match, or broke first (no space, a missing tool): say which
+        QStringList trouble; for (const QString& l : out.split('\n')) if (l.contains(QRegularExpression("quota|No space|Failed|failed|[Ee]rror|Traceback|not found")) && !trouble.contains(l.trimmed())) trouble << l.trimmed();
+        const QRegularExpressionMatch srcs = QRegularExpression(R"(simplexy: found (\d+) sources)").match(out);
+        if (srcs.hasMatch()) r["sources"] = srcs.captured(1).toInt();
+        if (!trouble.isEmpty()) { r["error"] = "solve-field failed: " + trouble.mid(0, 3).join(" | ").left(400); r["solver_output"] = out.right(2000); }
+        else r["error"] = QString("no solution (%1; too few stars, cloud, or no matching index)").arg(srcs.hasMatch() ? srcs.captured(1) + " sources found" : QString("no sources found"));
+        return r;
+    }
     const double ra = c.captured(1).toDouble(), dec = c.captured(2).toDouble();
     const QRegularExpressionMatch rot = QRegularExpression(R"(up is ([-\d.]+) degrees E of N)").match(out), sz = QRegularExpression(R"(Field size: ([\d.]+) x ([\d.]+) arcminutes)").match(out);
     const Astro::Site site{req["lat_deg"].toDouble(52.2054), req["lon_deg"].toDouble(0.1218)};
@@ -501,7 +524,7 @@ QJsonObject ControlServer::doSolve(const QJsonObject& req)
 QJsonObject ControlServer::doSnapshot(const QJsonObject& req)
 {
     if (!m_backend->isConnected()) return fail("not connected");
-    QString dir = req["dir"].toString(originDataDir());
+    QString dir = req["dir"].toString(m_backend->sky().framesDirectory());
     QDir().mkpath(dir);
     int timeoutMs = req["timeout"].toInt(30) * 1000;
 
@@ -741,6 +764,10 @@ QJsonObject ControlServer::handleUncached(const QJsonObject& req)
     if (cmd == "frame_stats") return doFrameStats(req);
     if (cmd == "sky_note") {                          // {"az","alt","obstructed"}: evidence from a twilight survey for the learned obstruction map
         if (!req.contains("az") || !req.contains("alt")) return fail("need 'az' and 'alt'");
+        if (req.contains("sky_rate")) {                // {"az","alt","sky_rate","exposure","iso"}: a reading from the run's dark-sky check, for the glare map
+            const double ex = m_backend->sky().noteSkyRate(req["az"].toDouble(), req["alt"].toDouble(), req["sky_rate"].toDouble(), req["exposure"].toDouble(), req["iso"].toInt(800), QDateTime::currentDateTimeUtc());
+            return std::isnan(ex) ? QJsonObject{{"ok", true}, {"recorded", false}, {"why", "exposure under 8 s, or no dark baseline yet at this ISO"}} : QJsonObject{{"ok", true}, {"recorded", true}, {"excess", ex}};
+        }
         m_backend->sky().noteSurvey(req["az"].toDouble(), req["alt"].toDouble(), req["obstructed"].toBool(), QDateTime::currentDateTimeUtc());
         return QJsonObject{{"ok", true}};
     }
@@ -854,33 +881,33 @@ QJsonObject ControlServer::handleUncached(const QJsonObject& req)
     // Sidereal tracking on or off: {"enabled": false}. Mount/EnableTracking {"Value": bool} (found 12 Nov 2026 on firmware 1.5.6286: StopTracking is an
     // "Unknown command", EnableTracking answers -801 to any other parameter name). An initialisation leaves the firmware tracking, which moves the encoders under
     // the host's rate moves and solves; hostalign calibrate/goto switch it off first. Rate moves do not turn it back on.
-    // Absolute alt/az goto in the firmware's frame (Mount/GotoAltAzm, radians): {"alt_deg", "az_deg", "wait": true, "timeout": 120, "keep_tracking": false}.
-    // Needs the firmware initialised (a fake initialisation will do: its frame is then the encoders plus two constants). A goto leaves the mount tracking, so
-    // tracking is switched off when it ends (EnableTracking Value false) unless keep_tracking. With "wait": false it returns after the acknowledgement and the
-    // caller polls IsGotoOver (hostalign does, to keep its cable count through the move).
+    // Alt/az goto: {"alt_deg", "az_deg", "wait": true, "timeout": 120}. Mount/GotoAltAzm is no longer sent (2026-11-30): its tracking-off afterwards outlived a
+    // sky reference hop on 2026-11-29 and the rest of the night trailed. The position is converted to J2000 RA/Dec for now, with the firmware's own site
+    // (Latitude/Longitude from the mount, so that its alt/az frame is the one that comes back; the request's lat_deg/lon_deg or Cambridge if it has none),
+    // and sent as GotoRaDec, which leaves the mount tracking. Needs the firmware initialised (a fake initialisation will do). A caller that wants tracking
+    // off afterwards says so with the "tracking" command. With "wait": false it returns after the acknowledgement and the caller polls IsGotoOver.
     if (cmd == "goto_altaz") {
         if (!m_backend->isConnected()) return fail("not connected");
         if (m_seq->active()) return fail("a sequence is running; stop it first");
         if (!req.contains("alt_deg") || !req.contains("az_deg")) return fail("need 'alt_deg' and 'az_deg'");
         const double alt = req["alt_deg"].toDouble(), az = std::fmod(std::fmod(req["az_deg"].toDouble(), 360.0) + 360.0, 360.0);
         if (alt < -5 || alt > 89) return fail("alt_deg must be -5..89 (the firmware's frame)");
-        m_backend->sendCommand("GotoAltAzm", "Mount", QJsonObject{{"Alt", alt * M_PI / 180.0}, {"Azm", az * M_PI / 180.0}});
-        const QJsonObject ack = waitResponse(m_backend->lastSequenceId(), 5000);
-        if (ack.isEmpty()) return fail("no acknowledgement from GotoAltAzm");
-        if (ack["ErrorCode"].toInt() != 0) return fail("GotoAltAzm rejected: " + ack["ErrorMessage"].toString());
-        if (!req["wait"].toBool(true)) return QJsonObject{{"ok", true}, {"waiting", false}};
-        QElapsedTimer t; t.start(); bool started = false; QJsonObject cur;
-        while (t.elapsed() < req["timeout"].toInt(120) * 1000) {
-            QEventLoop loop; QTimer::singleShot(500, &loop, &QEventLoop::quit); loop.exec();
-            cur = queryMount(3000);
-            if (cur.isEmpty()) continue;
-            if (!cur["IsGotoOver"].toBool()) started = true;
-            if ((started || t.elapsed() > 8000) && cur["IsGotoOver"].toBool()) {
-                if (!req["keep_tracking"].toBool(false)) { m_backend->sendCommand("EnableTracking", "Mount", QJsonObject{{"Value", false}}); waitResponse(m_backend->lastSequenceId(), 5000); }
-                return QJsonObject{{"ok", true}, {"mount", cur}, {"elapsed_ms", (int)t.elapsed()}};
-            }
+        const QJsonObject m = queryMount(3000);
+        Astro::Site site{req["lat_deg"].toDouble(52.2054), req["lon_deg"].toDouble(0.1218)};
+        if (m.contains("Latitude") && m.contains("Longitude") && (m["Latitude"].toDouble() != 0 || m["Longitude"].toDouble() != 0))
+            site = Astro::Site{m["Latitude"].toDouble() * 180.0 / M_PI, m["Longitude"].toDouble() * 180.0 / M_PI};
+        const Astro::Equatorial eq = Astro::altAzToJ2000(alt, az, site, QDateTime::currentDateTimeUtc());
+        const QJsonObject conv{{"ra_hours", eq.raHours}, {"dec_deg", eq.decDeg}, {"site_lat_deg", site.latDeg}, {"site_lon_deg", site.lonDeg}};
+        if (!req["wait"].toBool(true)) {
+            m_backend->gotoPosition(eq.raHours, eq.decDeg);
+            const QJsonObject ack = waitResponse(m_backend->lastSequenceId(), 5000);
+            if (ack.isEmpty()) return fail("no acknowledgement from GotoRaDec");
+            if (ack["ErrorCode"].toInt() != 0) return fail("GotoRaDec rejected: " + ack["ErrorMessage"].toString());
+            return QJsonObject{{"ok", true}, {"waiting", false}, {"converted", conv}};
         }
-        return QJsonObject{{"ok", false}, {"error", "GotoAltAzm did not complete"}, {"mount", cur}};
+        QJsonObject r = doGoto(QJsonObject{{"ra_hours", eq.raHours}, {"dec_deg", eq.decDeg}, {"timeout", req["timeout"].toInt(120)}});
+        r["converted"] = conv;
+        return r;
     }
     if (cmd == "tracking") {
         if (!m_backend->isConnected()) return fail("not connected");

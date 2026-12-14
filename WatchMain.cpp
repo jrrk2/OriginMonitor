@@ -41,6 +41,7 @@
 #include <QProcess>
 #include <QSaveFile>
 #include <QPlainTextEdit>
+#include <QTextCursor>
 #include <QPushButton>
 #include <QQueue>
 #include <QFontDatabase>
@@ -305,7 +306,7 @@ public:
             r.type = path == "/planner" ? "text/html; charset=utf-8" : "application/json"; r.body = f.readAll(); return r;
         }
         if (path == "/" || path == "/now") return html(nowHtml(), 10);
-        if (path == "/log") { const QStringList lines = m_log->toPlainText().split('\n'); return html("<pre>" + esc(lines.mid(std::max(0, int(lines.size()) - 300)).join('\n')) + "</pre>", 15); }
+        if (path == "/log") { const QStringList lines = m_log->toPlainText().split('\n'); return html("<pre>" + esc(lines.mid(0, 300).join('\n')) + "</pre>", 15); }   // newest first, as the Log tab
         if (path == "/live") {
             if (!m_webLive.isValid() || m_webLive.elapsed() > 20000) { renderLive(); m_webLive.restart(); }
             return html(QString("<p class=dim>%1</p><p><img src='/img/live.jpg?v=%2' alt='live stack'></p>").arg(esc(m_liveInfo->text())).arg(QDateTime::currentSecsSinceEpoch()), 30);
@@ -316,9 +317,16 @@ public:
                         "Bayer: <b>fixed</b> = every frame split into colour the right way, <b>old</b> = stacked before 2026-11-21, when a third or more of tri-band frames "
                         "had red/blue and green swapped (washed-out nebula colour); restacking fixes it.</p>"
                         "<table><tr><th>Stack</th><th>Frames</th><th>Min</th><th>Filter</th><th>Colour</th><th>Bayer</th><th>Captured</th></tr>";
-            int good = 0;
+            int good = 0, live = 0; bool inFinals = false;
+            const QString head = "<tr><th>Stack</th><th>Frames</th><th>Min</th><th>Filter</th><th>Colour</th><th>Bayer</th><th>Captured</th></tr>";
             for (int i = 0; i < m_list->count(); ++i) {
                 const QString dir = m_list->item(i)->data(Qt::UserRole).toString();
+                if (m_list->item(i)->data(Qt::UserRole + 1).toBool() && !inFinals) {
+                    inFinals = true;
+                    h += "</table><h2>Finals</h2><p class=dim>Restacks of every good frame of a target across nights (tools/restack.py; imported CCDciel captures: "
+                         "tools/import_ccdciel.py), in " + esc(m_dir) + "/finals.</p><table>" + head;
+                }
+                if (!inFinals) ++live;
                 StackInfo s = readHeader(dir + "/state.bin"); readColour(dir, s);
                 if (s.gaia && s.fixedLayout) ++good;
                 h += QString("<tr><td><a href='/stack/%1'>%2</a></td><td>%3</td><td>%4</td><td>%5</td><td>%6</td><td>%7</td><td class=dim>%8</td></tr>")
@@ -326,7 +334,7 @@ public:
                          .arg(s.gaia ? "<b>Gaia</b>" : "star WB").arg(s.fixedLayout ? "<b>fixed</b>" : "old")
                          .arg(esc(captureRange(s, dir)));
             }
-            return html(h + QString("</table><p class=dim>%1 of %2 stacks fully corrected (Gaia colour and fixed Bayer layout).</p>").arg(good).arg(m_list->count()), 0);
+            return html(h + QString("</table><p class=dim>%1 of %2 stacks fully corrected (Gaia colour and fixed Bayer layout); %3 live, %4 finals.</p>").arg(good).arg(m_list->count()).arg(live).arg(m_list->count() - live), 0);
         }
         if (path.startsWith("/stack/")) {
             bool ok = false; const int i = path.mid(7).toInt(&ok); if (!ok || i < 0 || i >= m_list->count()) { r.status = 404; r.type = "text/plain"; r.body = "no such stack\n"; return r; }
@@ -540,7 +548,7 @@ private:
         auto* bar = new QHBoxLayout; m_showEv = new QCheckBox("telescope / daemon events"); m_showEv->setChecked(true);
         m_showRun = new QCheckBox("supervisor decisions"); m_showRun->setChecked(true); m_follow = new QCheckBox("follow"); m_follow->setChecked(true);
         bar->addWidget(m_showEv); bar->addWidget(m_showRun); bar->addStretch(); bar->addWidget(m_follow); v->addLayout(bar);
-        m_log = new QPlainTextEdit; m_log->setReadOnly(true); m_log->setMaximumBlockCount(5000); m_log->setLineWrapMode(QPlainTextEdit::NoWrap);
+        m_log = new QPlainTextEdit; m_log->setReadOnly(true); m_log->setLineWrapMode(QPlainTextEdit::NoWrap);
         m_log->setFont(QFontDatabase::systemFont(QFontDatabase::FixedFont)); v->addWidget(m_log);
         return w;
     }
@@ -630,14 +638,26 @@ private:
     {
         const QString keep = m_list->currentItem() ? m_list->currentItem()->data(Qt::UserRole).toString() : QString();
         m_list->clear();
-        const QFileInfoList dirs = QDir(m_dir + "/stacks").entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot, QDir::Time);   // newest first
-        for (const QFileInfo& d : dirs) {
-            if (d.fileName().startsWith('_')) continue;                                  // stacks/_fragments_<date>: superseded fragments (tools/consolidate.py)
-            StackInfo s = readHeader(d.absoluteFilePath() + "/state.bin"); readColour(d.absoluteFilePath(), s);
-            const QString text = s.ok ? QString("%1\n  %2 frames, %3 min%4   %5\n  %6").arg(d.fileName()).arg(s.frames).arg(s.exposure / 60, 0, 'f', 0)
+        // newest first by the last frame captured (colour.json), else by when state.bin was saved: a directory's own time only changes when files come or go
+        // then DATA/finals/<name>_<filter>: the restacks across nights (tools/restack.py, tools/import_ccdciel.py), marked "final:", after the live stacks
+        struct Entry { QFileInfo d; StackInfo s; QDateTime when; bool final; };
+        std::vector<Entry> entries;
+        for (const bool final : {false, true}) {
+            for (const QFileInfo& d : QDir(m_dir + (final ? "/finals" : "/stacks")).entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot)) {
+                if (d.fileName().startsWith('_')) continue;                              // stacks/_fragments_<date>: superseded fragments (tools/consolidate.py)
+                if (final && !QFileInfo::exists(d.absoluteFilePath() + "/state.bin")) continue;      // a restack still running, or one that stacked nothing
+                Entry e{d, readHeader(d.absoluteFilePath() + "/state.bin"), {}, final}; readColour(d.absoluteFilePath(), e.s);
+                e.when = e.s.last.isValid() ? e.s.last : QFileInfo(d.absoluteFilePath() + "/state.bin").exists() ? QFileInfo(d.absoluteFilePath() + "/state.bin").lastModified() : d.lastModified();
+                entries.push_back(e);
+            }
+        }
+        std::stable_sort(entries.begin(), entries.end(), [](const Entry& a, const Entry& b) { return a.final != b.final ? !a.final : a.when > b.when; });
+        for (const Entry& e : entries) {
+            const QFileInfo& d = e.d; const StackInfo& s = e.s;
+            const QString text = s.ok ? QString("%1\n  %2 frames, %3 min%4   %5\n  %6").arg((e.final ? "final: " : "") + d.fileName()).arg(s.frames).arg(s.exposure / 60, 0, 'f', 0)
                                             .arg(s.filter.isEmpty() ? QString() : ", " + s.filter).arg(captureRange(s, d.absoluteFilePath())).arg(corrections(s))
                                       : QString("%1\n  (no state)   %2").arg(d.fileName(), d.lastModified().toString("yyyy-MM-dd HH:mm"));
-            auto* it = new QListWidgetItem(text); it->setData(Qt::UserRole, d.absoluteFilePath()); m_list->addItem(it);
+            auto* it = new QListWidgetItem(text); it->setData(Qt::UserRole, d.absoluteFilePath()); it->setData(Qt::UserRole + 1, e.final); m_list->addItem(it);
             if (d.absoluteFilePath() == keep) m_list->setCurrentItem(it);
         }
         if (!m_list->count()) m_stackInfo->setText("no stacks under " + m_dir + "/stacks");
@@ -762,8 +782,14 @@ private:
     void append(const QString& kind, const QString& text)
     {
         if ((kind == "event" && !m_showEv->isChecked()) || (kind == "run" && !m_showRun->isChecked())) return;
-        m_log->appendPlainText((kind == "run" ? "[run]   " : "[event] ") + text);
-        if (m_follow->isChecked()) m_log->verticalScrollBar()->setValue(m_log->verticalScrollBar()->maximum());
+        // newest at the top; the block limit is kept here, since QPlainTextEdit's own would drop the newest lines from the top
+        QTextCursor c(m_log->document()); c.movePosition(QTextCursor::Start);
+        c.insertText((kind == "run" ? "[run]   " : "[event] ") + text + (m_log->document()->isEmpty() ? QString() : QString("\n")));
+        while (m_log->document()->blockCount() > 5000) {
+            QTextCursor e(m_log->document()); e.movePosition(QTextCursor::End); e.movePosition(QTextCursor::StartOfBlock, QTextCursor::KeepAnchor);
+            e.movePosition(QTextCursor::PreviousCharacter, QTextCursor::KeepAnchor); e.removeSelectedText();
+        }
+        if (m_follow->isChecked()) m_log->verticalScrollBar()->setValue(0);
     }
     void applyNight(bool on)
     {

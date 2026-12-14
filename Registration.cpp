@@ -100,7 +100,16 @@ RegResult registerStars(const std::vector<SkyStar>& ref, const std::vector<SkySt
         double rms = 0; const int n = refine(ref, tgt, T, rms);
         if (n >= need && n > R.inliers) { R.ok = true; R.T = T; R.inliers = n; R.rms = rms; }
     };
-    if (guess) { attempt(*guess); if (R.ok) return R; }
+    // The guess is trusted alone only when it matches a good share of the stars. Hot sensels and other fixed features that pass the star filter sit at the same sensor position in every
+    // frame, so a refinement can lock onto them near the identity: on the Horsehead (2026-12-12, 300-star lists, 33-56 of them at identical positions) the guess gave 38-66 inliers at
+    // rotation ~0 while the field had turned 0.6-1.9 deg, and the pair voting found 111-143. Every frame after the field had turned ~0.5 deg read "patchy" and was left out.
+    RegResult fromGuess;
+    if (guess) {
+        attempt(*guess);
+        if (R.ok && R.inliers >= std::max(need, int(0.25 * std::min(ref.size(), tgt.size())))) return R;
+        fromGuess = R; R = RegResult(); R.tried = int(tgt.size());
+    }
+    struct KeepBest { RegResult& r; const RegResult& g; ~KeepBest() { if (g.ok && g.inliers > r.inliers) { const int t = r.tried; r = g; r.tried = t; } } } keepBest{R, fromGuess};
 
     // Pair voting over the brightest K stars of each list: 40 first (fast), then 80 when that finds nothing. Bright-star ranks are scrambled when the frames differ in ISO or saturate
     // (21 Apr M101, ISO 1000 against an ISO 200 reference: 98 of 599 frames matched with K=40, 582 with K=80; PixInsight StarAlignment matched 588).

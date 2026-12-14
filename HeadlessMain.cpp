@@ -10,6 +10,7 @@
 #include "FocusAnalyzer.hpp"
 #include "OriginBackend.hpp"
 #include "Planner.hpp"
+#include "GlareMap.hpp"
 #include "Weather.hpp"
 #include "FlatAnalyzer.hpp"
 #include "Mail.hpp"
@@ -18,6 +19,8 @@
 
 #include <QCoreApplication>
 #include <QSaveFile>
+#include <atomic>
+#include <thread>
 #include <QDateTime>
 #include <QElapsedTimer>
 #include <QFile>
@@ -71,13 +74,15 @@ QList<Arg> plannerArgs()
 {
     return {O("date", 's', "local evening date YYYY-MM-DD (default: the night we are in)"), O("horizon", 's', "horizon JSON file (default: $ORIGIN_HORIZON or tools/horizon.json)"),
             O("min-alt", 'd', "flat horizon floor when there is no file, deg", "20"), O("sun-alt", 'd', "Sun altitude below which it is dark, deg", "-18"),
-            O("moon-sep", 'd', "minimum Moon separation, deg", "30"), O("min-block", 'd', "shortest useful block, minutes", "45"), O("max-block", 'd', "longest time on one target, minutes", "60"),
+            O("moon-sep", 'd', "minimum Moon separation, deg", "30"), O("min-block", 'd', "shortest useful block, minutes", "45"), O("max-block", 'd', "longest time on one target, minutes", "60"), O("cluster-block", 'd', "longest (and shortest needed) time on a star cluster, minutes", "30"),
             O("step", 'd', "time step, minutes", "5"), O("sky-map", 'b', "also use the obstruction bins learned in <data dir>/sky_map.json"),
             O("lat", 'd', "site latitude, deg north", "52.2054"), O("lon", 'd', "site longitude, deg east", "0.1218"), O("top", 'i', "targets to list", "25"), O("text", 'b', "human-readable table instead of JSON"),
             O("boost", 's', "priority boosts, e.g. M1=5,M31=2 (added to ~/.config/origin/target_boost.json); a boosted target wins whenever it is observable"),
             O("novelty", 'o', "on|off prefer new and under-covered targets: less stacked exposure in <data dir>/stacks than its surface brightness needs (15 min for clusters up to 60 min for the faintest nebulae; sessions added up, copies left out) gains +4, more than that loses priority if imaged recently (-4 within 30 days, -5 within 3)", "on"),
             O("weather", 'o', "on|off drop hours the Open-Meteo forecast calls cloudy, wet or foggy (cached 1 h in the data dir; ignored if the request fails)", "on"),
-            O("min-quality", 'd', "forecast quality 0..1 below which an hour is unobservable", "0.5")};
+            O("min-quality", 'd', "forecast quality 0..1 below which an hour is unobservable", "0.5"),
+            O("planets", 's', "planets for the twilight windows, comma-separated, or none", "mercury,venus,mars,jupiter,saturn"),
+            O("planet-sun", 's', "the twilight window for planets: Sun altitude HIGH,LOW, deg (nautical twilight)", "-6,-12")};
 }
 
 const QList<Cmd>& commands()
@@ -156,7 +161,7 @@ const QList<Cmd>& commands()
         v.append({"focus-sweep", "action", "Move the focuser through positions around the current one, take frames, score the star HFR in-process and report the best position (restores the start unless --apply).", "", true, false,
                   {O("span", 'i', "steps either side of the current position", "600"), O("step", 'i', "step between positions", "100"), O("exposure", 'd', "seconds per frame", "4"), O("frames", 'i', "snapshots per position (median)", "3"),
                    O("dir", 's', "snapshot directory (default: temp)"), O("apply", 'b', "leave the focuser at the best position")}});
-        v.append({"hostalign", "action", "Alignment, gotos, tracking and focus by the host, the PI.N.S. way: a fake initialisation, plate solves (short untracked frames at high ISO) fitted with a pointing model (base tilt, encoder zeros, flexure, cone), moves by GotoAltAzm in the fake frame within the cable limit (timed rate slews in reserve), tracks handed to the firmware as TargetTrack paths, and a host V-curve focus fitted with a hyperbola. Actions: status, calibrate, goto, track, focus, neutral (cables hang straight here), reset. State in $ORIGIN_HOSTALIGN_DIR or ~/.config/origin (host_model.json, cordwrap.json). No clock cutoff: it is dark enough when frames plate-solve; the Sun must be below the horizon and no move aims within 30 deg of it.", "", true, false,
+        v.append({"hostalign", "action", "Alignment, gotos, tracking and focus by the host, the PI.N.S. way: a fake initialisation, plate solves (short untracked frames at high ISO) fitted with a pointing model (base tilt, encoder zeros, flexure, cone), moves by alt/az gotos (sent as GotoRaDec) in the fake frame within the cable limit (timed rate slews in reserve), tracks handed to the firmware as TargetTrack paths, and a host V-curve focus fitted with a hyperbola. Actions: status, calibrate, goto, track, focus, neutral (cables hang straight here), reset. State in $ORIGIN_HOSTALIGN_DIR or ~/.config/origin (host_model.json, cordwrap.json). No clock cutoff: it is dark enough when frames plate-solve; the Sun must be below the horizon and no move aims within 30 deg of it.", "", true, false,
                   [] { QList<Arg> a = {P("action", 's', "status | calibrate | goto | track | focus | neutral | reset", false),
                             O("points", 'i', "calibrate: points on the golden spiral", "12"), O("wait", 'd', "calibrate: minutes to keep retrying the first solve while the sky is too bright", "0"), O("point-min-alt", 'd', "calibrate: lowest point, deg", "25"), O("point-max-alt", 'd', "calibrate: highest point, deg", "75"),
                             O("exposure", 'd', "seconds per frame (solves and focus): short, as the mount does not track (0.5 s trails at most ~5 px)", "0.5"), O("iso", 'i', "ISO (high, for the short frames)", "6400"),
@@ -181,7 +186,13 @@ const QList<Cmd>& commands()
                                        O("max-exposure", 'd', "longest exposure, s: used for faint targets, 40% of it for the brightest, and further limited by field rotation for each block", "20"),
                                        O("cloud-patience", 'd', "minutes of cloud before going to a backup target", "10"), O("stop-for-rain", 'b', "park and end the night on a rain forecast (off by default: there is no dome, so parking keeps nothing dry, and the dew heater copes with light rain; rain is handled as cloud)"), O("give-up", 'd', "minutes of cloud on one block before moving to the next block", "60"),
                                        O("not-before", 's', "\"dusk\" (Sun below -12 deg at the site) or a local HH:MM; no slewing before this", "dusk"), O("connect", 's', "telescope host to reconnect to (default: the server's)"),
-                                       O("mail", 'b', "e-mail a summary of the night when the run ends")};
+                                       O("mail", 'b', "e-mail a summary of the night when the run ends"),
+                                       O("sky-ref", 'd', "minutes between sky reference hops on targets wider than the field (0: none): the same altitude, offset in azimuth either side, frames for the stacker's sky level", "0"),
+                                       O("sky-ref-size", 'd', "sky reference hops on targets at least this big, arcmin (the field is 75 x 50)", "50"),
+                                       O("twilight-planets", 'o', "on|off|dusk|dawn shoot the planets (see planets) in the twilight windows: at dusk from the start of the run until the Sun reaches the low end of --planet-sun (the survey follows), at dawn after the last block from the Sun at the low end until the high end (until -9 deg when dawn flats are pending)", "on"),
+                                       O("twilight-survey", 'o', "on|off use the wait between the slew guard (Sun -12) and the first block (Sun -18) for the obstruction survey of tonight's places (see survey)", "on"),
+                                       O("dark-sky-check", 'o', "on|off at the first block of a moonless night (Moon below -5 deg), at most every --dark-sky-every nights: ~6 min of 20 s frames on the places the glare map doubts (bright on one night only), low in the south and near the zenith, read against the dark baseline into the glare map (a place is glare once it is bright on two nights). Off by default since 2026-11-30: it holds up the first block", "off"),
+                                       O("dark-sky-every", 'd', "nights between dark-sky checks", "6")};
                        QList<Arg> pa = plannerArgs();
                        for (Arg& x : pa) if (x.name == "min-quality") x.help += " (run default 0.2: the forecast is a soft prior, the sky monitor decides)";
                        return a + pa; }()});
@@ -195,8 +206,10 @@ const QList<Cmd>& commands()
         v.append({"sky-survey", "action", "Sky brightness survey: point at a fixed grid of places (near the zenith, four at 65 deg, eight at 45 deg; those under the horizon profile are left out), take a frame at each and measure the sky level and the stars. Reports each place's sky brightness relative to the darkest one (delta mag; 0 = darkest) and, with --zero-point, in mag/arcsec^2. The star count is a transparency hint. Needs an aligned mount, the Sun below --sun-limit and no unattended run. Writes sky_survey_<night>.json.",
                   "", true, false, [] { QList<Arg> a = {O("exposure", 'd', "starting exposure, s (adapted when the frame is too bright or too faint)", "5"), O("iso", 'i', "ISO", "800"), O("sun-limit", 'd', "Sun altitude it must be below, deg", "-15"), O("max-minutes", 'd', "stop after this long", "30"),
                                                    O("zero-point", 'd', "magnitude that gives 1 ADU/s at this ISO (instrument calibration; without it only relative values are reported)"), O("dry-run", 'b', "list the places, do nothing")}; return a + plannerArgs(); }()});
-        v.append({"flats", "action", "Take flat frames of a uniformly lit sky (an overcast deck, or twilight near the zenith) at the pointing the tube has now and analyse them: vignetting, dust shadows, colour, gradient, noise. Adapts the exposure to put the sky --target-adu above black, writes master_flat_<tag>.fits and two pictures to <data dir>/flats/. Does not move the telescope.",
-                  "", true, false, {O("frames", 'i', "frames to take", "16"), O("iso", 'i', "ISO (use the ISO of the lights)", "800"), O("target-adu", 'd', "sky level above black to aim for, ADU", "20000"), O("max-exposure", 'd', "longest exposure, s", "2"), O("tag", 's', "name for the outputs (default: iso and time)"), O("no-keep", 'b', "delete the raw frames after the analysis")}});
+        v.append({"flats", "action", "Take flat frames of a uniformly lit sky (an overcast deck, or twilight near the zenith) at the pointing the tube has now and analyse them: vignetting, dust shadows, colour, gradient, noise. Adapts the exposure to put the sky --target-adu above black, writes master_flat_<tag>.fits and two pictures to <data dir>/flats/. Does not move the telescope. With --next-dawn the request is remembered and the unattended run takes them at dawn instead.",
+                  "", true, false, {O("frames", 'i', "frames to take", "16"), O("iso", 'i', "ISO (use the ISO of the lights)", "800"), O("target-adu", 'd', "sky level above black to aim for, ADU", "20000"), O("max-exposure", 'd', "longest exposure, s", "2"), O("tag", 's', "name for the outputs (default: iso and time)"), O("no-keep", 'b', "delete the raw frames after the analysis"),
+                                     O("next-dawn", 'b', "do not take them now: remember to take them at the end of the next unattended run that lasts until dawn (pointed 75 deg up away from the Sun, at the run's ISO unless --iso is given), then park; kept until they are taken"),
+                                     O("cancel", 'b', "forget a --next-dawn request"), O("pending", 'b', "show the --next-dawn request, if any")}});
         v.append({"flat-analyze", "analysis", "Analyse existing raw flat frames (see flats): --dir with snapshot_*.fits, or --files a.fits,b.fits.", "", false, true,
                   {O("dir", 's', "directory of raw FITS flat frames"), O("files", 's', "comma-separated FITS files"), O("tag", 's', "name for the outputs", "analysis")}});
         v.append({"goto-altaz", "action", "Slew to a horizontal position by converting it to J2000 RA/Dec for the current time and using the ordinary goto (bounded by the mount's own limits). Needs an aligned (or fake-initialized) mount.", "", true, false,
@@ -206,6 +219,11 @@ const QList<Cmd>& commands()
                    O("lat", 'd', "site latitude, deg north", "52.2054"), O("lon", 'd', "site longitude, deg east", "0.1218"), O("text", 'b', "one line per body instead of JSON")}});
         v.append({"goto-body", "action", "Slew to the Sun-free position of a Moon or planet now (topocentric J2000 from CSPICE) and report where it was aimed. Refuses below 20 deg altitude and the Sun (never point the telescope at the Sun).", "", true, false,
                   {P("name", 's', "moon, mercury, venus, mars, jupiter, saturn, uranus, neptune or pluto"), O("lat", 'd', "site latitude", "52.2054"), O("lon", 'd', "site longitude", "0.1218"), O("timeout", 'i', "seconds", "240")}});
+        v.append({"planets", "action", "Shoot the planets now (the run calls it in the twilight windows: see schedule's twilight_planets and run --twilight-planets): for each planet above 20 deg and the horizon profile, in the order the plan gives (the one that leaves first goes first), goto, find the exposure that puts the disc at about 40% of full scale without saturating (ISO 100 by default), take --frames frames for stacking, and for Jupiter and Saturn a few longer frames that show the moons. Frames go to <data dir>/planets/<night>/<planet>/. Needs an aligned mount; refuses the Sun and an unattended run.", "", true, false,
+                  [] { QList<Arg> a = {O("names", 's', "planets to shoot, comma-separated (default: --planets, those up now)"), O("frames", 'i', "frames per planet at the disc exposure", "20"), O("iso", 'i', "ISO", "100"),
+                                       O("moon-frames", 'i', "longer frames for the moons of Jupiter and Saturn (0: none)", "3"), O("max-minutes", 'd', "stop starting new planets after this many minutes", "40"), O("dry-run", 'b', "list what would be shot, no motion"),
+                                       O("measure", 's', "only measure this FITS frame as the exposure search does (peak, sky, position); no motion")};
+                       return a + plannerArgs(); }()});
         v.append({"track", "action", "Follow an asteroid or comet (its SPK fetched with tools/fetch_spk.py) with a capture sequence: the telescope tracks the stars and is re-pointed by goto whenever the object has drifted --recentre of the field's short side. Logs every frame with the object's predicted position to DATA/track_<name>_<date>.jsonl (check with tools/track_check.py). Slews: refuses before Sun -12 deg, while an unattended run is active, uninitialised, or with the object under --min-alt. --dry-run lists the track and the re-pointings.", "", true, false,
                   {P("name", 's', "the object: its name, number or file name as in DATA/spk (e.g. 524522, zoozve, 363790)"), O("hours", 'd', "how long to follow it", "2"), O("exposure", 'd', "seconds per frame (keep the object's trail short)", "10"),
                    O("iso", 'i', "ISO", "800"), O("recentre", 'd', "re-point when the object has drifted this fraction of the field's short side (0.84 deg)", "0.25"), O("min-alt", 'd', "stop when the object is lower than this, deg", "30"),
@@ -227,6 +245,7 @@ const QList<Cmd>& commands()
         v.append({"forecast-accuracy", "planning", "How good the weather forecast has been: compares the archived dusk forecast of each night with the frames the sequencer took (usable fraction per hour). Writes forecast_accuracy.csv/.json in the data dir; reports bias (positive = the sky was better than forecast).", "", false, true, {}});
         v.append({"autorun", "planning", "Dusk launcher for cron (every 5 minutes): once per night, if the telescope is out and reachable, starts the daemon, connects, initializes the mount if needed and starts 'run --unattended --mail' in the background. Does nothing (quietly) when the telescope does not answer, when nothing is observable, when rain is forecast (with --stop-for-rain), or when ~/.config/origin/autorun.off exists. Slews the telescope: only schedule it if that is wanted.", "", true, false,
                   [] { QList<Arg> a = {O("telescope", 's', "telescope host", "192.168.1.195"), O("stop-for-rain", 'b', "do not launch on a rain forecast, and pass --stop-for-rain to the run (off by default)"), O("start-after", 's', "\"dusk\" (autorun begins when the Sun is below --probe-sun-alt; the run itself waits for -12 deg) or a local HH:MM; never act before this", "dusk"), O("probe-sun-alt", 'd', "Sun altitude below which autorun starts: raises the tube, probes with plate solves (exposure scaled to the sky brightness) and initializes; the run still waits for -12", "-7"), O("stop-before-dawn", 'd', "minutes before the end of darkness after which no run is started", "60"),
+                                       O("sky-ref", 'd', "passed to the run: minutes between sky reference hops on targets wider than the field (frames of blank sky at the same altitude either side; 0: none, the default since 2026-11-30: a hop stops the stacking)", "0"),
                                        O("dry-run", 'b', "say what would be done, do nothing"), O("init-fallback", 'o', "off | fake-init: after a failed initialize, fake-initialize, goto sky on the other side of the meridian and retry (UNTESTED on the real mount; off by default)", "off"), O("ignore-time", 'b', "skip the evening/dawn time gates (testing)"), O("no-mail", 'b', "send no e-mails (testing)"), O("iso", 'i', "ISO for the run", "800"), O("max-exposure", 'd', "longest exposure for the run, s", "20")};
                        return a + plannerArgs(); }()});
         v.append({"park", "planning", "Save the stack and slew to Polaris (safe park).", "", true, false, {}});
@@ -455,14 +474,27 @@ Planner::Options plannerOptions(const Parsed& p, const Cmd& c)
     // the learned obstruction and glare bins are always used by the unattended commands (run, autorun, survey); for the others they are opt-in
     if (p.v.contains("sky-map") || c.name == "run" || c.name == "autorun" || c.name == "survey") o.skyMapFile = originDataDir() + "/sky_map.json";
     o.minAlt = num(p, c, "min-alt"); o.sunAlt = num(p, c, "sun-alt"); o.moonSep = num(p, c, "moon-sep");
-    o.minBlockMin = num(p, c, "min-block"); o.maxBlockMin = num(p, c, "max-block"); o.stepMin = num(p, c, "step"); o.top = int(num(p, c, "top"));
+    { const QString pl = str(p, "planets", "mercury,venus,mars,jupiter,saturn").toLower(); o.planets = pl == "none" ? QStringList() : pl.split(',', Qt::SkipEmptyParts);
+      for (QString& x : o.planets) x = x.trimmed();
+      const QStringList ps = str(p, "planet-sun", "-6,-12").split(','); if (ps.size() == 2) { o.planetSunHigh = ps[0].toDouble(); o.planetSunLow = ps[1].toDouble(); } }
+    o.minBlockMin = num(p, c, "min-block"); o.maxBlockMin = num(p, c, "max-block"); o.clusterBlockMin = num(p, c, "cluster-block"); o.stepMin = num(p, c, "step"); o.top = int(num(p, c, "top"));
     Planner::setStacksDir(str(p, "novelty", "on") == "off" ? QString() : originDataDir() + "/stacks");     // prefer targets not imaged before
     {   // wish list: ~/.config/origin/target_boost.json {"M1": 5} and/or --boost M1=5,M31=2
-        QMap<QString, int> boosts;
+        QMap<QString, int> boosts; QMap<QString, double> maxMoon;
         QFile bf(QDir::homePath() + "/.config/origin/target_boost.json");
-        if (bf.open(QIODevice::ReadOnly)) { const QJsonObject b = QJsonDocument::fromJson(bf.readAll()).object(); for (auto it = b.begin(); it != b.end(); ++it) boosts[it.key()] = it.value().toInt(); }
+        // a value is a number, or {"boost": N, "max_moon": 0.3}: then the boost counts only while the Moon is down or at most that fraction lit (the planner checks every
+        // step, so the dark hours after moonset count on a half-lit night), and a faint target waits for them instead of winning under the Moon
+        if (bf.open(QIODevice::ReadOnly)) {
+            const QJsonObject b = QJsonDocument::fromJson(bf.readAll()).object();
+            for (auto it = b.begin(); it != b.end(); ++it) {
+                if (!it.value().isObject()) { boosts[it.key()] = it.value().toInt(); continue; }
+                const QJsonObject e = it.value().toObject();
+                if (e.contains("max_moon")) maxMoon[it.key()] = e["max_moon"].toDouble();
+                boosts[it.key()] = e["boost"].toInt();
+            }
+        }
         if (p.v.contains("boost")) for (const QString& kv : str(p, "boost").split(',', Qt::SkipEmptyParts)) { const QStringList a = kv.split('='); if (a.size() == 2) boosts[a[0].trimmed()] = a[1].toInt(); }
-        Planner::setBoosts(boosts);
+        Planner::setBoosts(boosts, maxMoon);
     }
     {   // tonight's "not this one" list (OriginWatch's Tasks tab): ~/.config/origin/target_skip.json {"night": "YYYY-MM-DD", "skip": ["M27"]}; another night's list is ignored
         QFile sf(QDir::homePath() + "/.config/origin/target_skip.json");
@@ -969,7 +1001,10 @@ struct RunState {
     QString night; QJsonArray plan; int block = -1;         // tonight's plan and the block being run (for run_state.json)
     QJsonObject current;                                    // what is being observed now: {key, until, override}
     qint64 controlDone = 0; bool replan = false, stop = false;
-    bool mail = false; int auxReboots = 0;                  // --mail (alerts as well as the summary); reboots tried tonight for a dead aux bus
+    bool mail = false, trailAlerted = false; int auxReboots = 0;               // --mail (alerts as well as the summary); reboots tried tonight for a dead aux bus
+    QDateTime lastDewCheck; bool dewAlerted = false, dewRisk = false;       // dewWatch()
+    double skyRefMin = 0;                                   // --sky-ref
+    double skyRefSize = 50;                                 // --sky-ref-size
 };
 RunState g_run;
 
@@ -996,6 +1031,8 @@ QJsonObject readJsonFile(const QString& path) { QFile f(path); return f.open(QIO
 // and every poll inside a block: when one is due it runs it (the caller has stopped the sequence) and returns true.
 QJsonObject dueExtra(const QDateTime& now);
 bool runExtra(const QJsonObject& e);
+// Flats remembered for dawn ('flats --next-dawn', ~/.config/origin/flats_request.json): the run takes them before it parks; see dawnFlats.
+QJsonObject dawnFlats();
 
 void writeRunState(const QString& phase = "running")
 {
@@ -1024,7 +1061,7 @@ QJsonObject overrideTarget(const QJsonObject& req)
     if (req.contains("ra_hours") && req.contains("dec_deg")) {
         const double ra = req["ra_hours"].toDouble(), dec = req["dec_deg"].toDouble();
         const Astro::AltAz aa = Astro::altAz({ra, dec}, g_run.o.site, now);
-        if (aa.alt < 25) return failure(QString("RA %1 h Dec %2 deg is at altitude %3 deg now; refusing").arg(ra, 0, 'f', 3).arg(dec, 0, 'f', 2).arg(aa.alt, 0, 'f', 0));
+        if (aa.alt < 10) return failure(QString("RA %1 h Dec %2 deg is at altitude %3 deg now; refusing").arg(ra, 0, 'f', 3).arg(dec, 0, 'f', 2).arg(aa.alt, 0, 'f', 0));
         t = {{"ok", true}, {"key", req["name"].toString(QString("RA%1_Dec%2").arg(ra, 0, 'f', 2).arg(dec, 0, 'f', 1))}, {"ra_hours", ra}, {"dec_deg", dec}};
     } else {
         Planner::Options o = g_run.o; o.weather.clear();
@@ -1238,6 +1275,66 @@ RunResult backupOrSkip(const QJsonObject& t, const QDateTime& endUtc, int depth,
     return RunResult::Skipped;
 }
 
+// Sky reference (--sky-ref): a nebula wider than the field (IC 1396, the Heart and Soul) leaves no sky in its own frames, so its level and colour cannot be told
+// from the sky's. Frames of blank sky beside it, at the same altitude (the same airmass and light-pollution level) and the block's exposure and ISO, give the
+// stacker the sky to subtract (tools/restack.py): the black level and the sky glow cancel. Azimuth offsets either side, wide enough to put the field SEP deg
+// from the target's centre on the sky (an azimuth step shrinks by cos(alt) there); none above 86 deg, where that step passes 60 deg. Auto-stacking is off
+// and the live target is "sky_ref" meanwhile, so no stack takes them; each frame is listed in <data dir>/sky_refs.jsonl. The caller has stopped the
+// sequence and goes back to the target after.
+QJsonObject skyRefHop(const QJsonObject& t, double exposure, int iso)
+{
+    const QJsonObject m = call("mount_status", {}, 15000)["mount"].toObject();
+    const double alt = m["Alt"].toDouble() * 180 / M_PI, az = m["Azm"].toDouble() * 180 / M_PI;
+    const double sep = t["size_arcmin"].toDouble() / 120.0 + 1.3;          // the target's radius, the field's half-diagonal (0.77 deg) and a margin
+    if (m.isEmpty() || alt > 86 || alt < 15) return {{"ok", false}, {"error", QString("altitude %1 deg").arg(alt, 0, 'f', 1)}};
+    const double daz = std::min(60.0, sep / std::cos(alt * M_PI / 180));
+    call("monitor", {{"auto_stack", false}}); call("target", {{"name", "sky_ref"}});
+    QJsonArray frames; QString err;
+    for (const int side : {-1, 1}) {
+        const QJsonObject g = call("goto_altaz", {{"alt_deg", alt}, {"az_deg", az + side * daz}, {"wait", true}, {"timeout", 120}}, 150000);
+        if (!g["ok"].toBool()) { err = "goto_altaz: " + g["error"].toString(); continue; }
+        for (int k = 0; k < 2; ++k) {
+            const QJsonObject f = call("snapshot", {{"exposure", exposure}, {"iso", iso}, {"timeout", int(exposure) + 40}}, (int(exposure) + 60) * 1000);
+            if (!f["ok"].toBool() || !f["path"].toString().endsWith(".fits", Qt::CaseInsensitive)) { err = "snapshot: " + f["error"].toString(); continue; }
+            const QJsonObject rec{{"time", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}, {"target", t["key"]}, {"file", f["path"].toString()},       // the full path: DATA/frames/sky_ref/ since 2026-11-23
+                                  {"exposure", exposure}, {"iso", iso}, {"alt_deg", alt}, {"az_deg", az + side * daz}, {"side", side}, {"separation_deg", sep}};
+            frames.append(rec);
+            QFile out(originDataDir() + "/sky_refs.jsonl");
+            if (out.open(QIODevice::Append)) out.write(QJsonDocument(rec).toJson(QJsonDocument::Compact) + "\n");
+        }
+    }
+    return {{"ok", !frames.isEmpty()}, {"frames", frames.size()}, {"alt_deg", alt}, {"daz_deg", daz}, {"separation_deg", sep}, {"error", err}};
+}
+
+// Dew watch, every 10 min of a block: the environment sensor (air, dew point, humidity, the corrector's front cell) and the dew heater (Auto/Manual, aggression
+// 1-10, output 0-2). The front cell is what fogs: on 2026-11-29, air at the dew point all night (100%), the heater flat out at 2.0 kept it at ~41 C, 33 C clear,
+// so the optics stayed dry. A front cell within 2 C of the dew point is a dew risk: the "dew" records say dew_suspected (the frames of that time are suspect), one alert mail.
+// The heater at full output with air within 0.5 C of the dew point is logged too (it has no more to give), but not alerted while the front cell is clear.
+void dewWatch(const QJsonObject& t)
+{
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    if (g_run.lastDewCheck.isValid() && g_run.lastDewCheck.secsTo(now) < 600) return;
+    g_run.lastDewCheck = now;
+    const QJsonObject last = call("status", {}, 15000)["last"].toObject();
+    const QJsonObject env = last["Environment/GetStatus"].toObject(), dh = last["DewHeater/GetStatus"].toObject();
+    if (env.isEmpty()) return;
+    const double air = env["AmbientTemperature"].toDouble(), dew = env["DewPoint"].toDouble(), hum = env["Humidity"].toDouble();
+    const bool hasFront = env.contains("FrontCellTemperature");
+    const double front = env["FrontCellTemperature"].toDouble(), level = dh["HeaterLevel"].toDouble(-1);
+    const bool risk = hasFront && front - dew < 2.0, heaterFull = level >= 1.95 && air - dew < 0.5;
+    QJsonObject rec{{"target", t["key"]}, {"air_c", air}, {"dew_point_c", dew}, {"humidity", hum}, {"heater_level", level}, {"heater_mode", dh["Mode"]}, {"aggression", dh["Aggression"]},
+                    {"dew_suspected", risk}, {"heater_full", heaterFull}};
+    if (hasFront) { rec["front_cell_c"] = front; rec["front_margin_c"] = front - dew; }
+    runLog("dew", rec);
+    g_run.dewRisk = risk;
+    if (risk && !g_run.dewAlerted) {
+        g_run.dewAlerted = true;
+        mailAlert("dew risk on the corrector", QString("The corrector's front cell is at %1 C, %2 C above the dew point (%3 C; air %4 C, humidity %5%). The dew heater is %6 at output %7 of 2 (aggression %8). "
+                  "The run log's dew records mark the suspect period; check the corrector.").arg(front, 0, 'f', 1).arg(front - dew, 0, 'f', 1).arg(dew, 0, 'f', 1).arg(air, 0, 'f', 1).arg(hum, 0, 'f', 0)
+                  .arg(dh["Mode"].toString("unknown")).arg(level, 0, 'f', 2).arg(dh["Aggression"].toInt()));
+    }
+}
+
 RunResult runTarget(const QJsonObject& t, const QDateTime& endUtc, int depth, bool isOverride)
 {
     const QDateTime t0 = QDateTime::currentDateTimeUtc();
@@ -1301,7 +1398,7 @@ RunResult runTarget(const QJsonObject& t, const QDateTime& endUtc, int depth, bo
         const QString bad = recoverCapture("the sequence would not start");
         if (!bad.isEmpty()) return captureFailed(bad);
     }
-    int trailedFrames = 0, regotos = 0; bool defocusIsCloud = false; QDateTime cloudSince, blockCloudStart; double cloudMinTotal = 0; QDateTime lastTick = QDateTime::currentDateTimeUtc();
+    int trailedFrames = 0, regotos = 0; bool defocusIsCloud = false; QDateTime cloudSince, blockCloudStart, lastSkyRef; double cloudMinTotal = 0; QDateTime lastTick = QDateTime::currentDateTimeUtc();
     qint64 seq = call("events", {{"since", 1e12}})["next"].toDouble();            // only events from now on
     bool obstructed = false; int failures = 0, blockRestarts = 0;
     while (true) {
@@ -1460,8 +1557,18 @@ RunResult runTarget(const QJsonObject& t, const QDateTime& endUtc, int depth, bo
                 trailedFrames = 0; call("set", {{"exposure", 0.5}, {"iso", iso}}); startSeq(exposure, iso, endUtc, true); lastTick = now; continue;
             }
         } else if (lastV == "trailed") {
-            if (++trailedFrames >= 2 && regotos < 3) {
+            if (++trailedFrames >= 2 && regotos >= 3 && !g_run.trailAlerted) {
+                // re-gotos have not cured it: tell someone tonight, not in the morning summary (2026-11-29: ten hours of trailed frames, nobody told)
+                g_run.trailAlerted = true;
+                const QJsonObject ms = call("mount_status", {{"fresh", true}}, 15000)["mount"].toObject();
+                mailAlert("stars still trailed after 3 re-gotos", QString("Target %1: every frame trailed, three re-gotos did not help. The mount reports IsTracking %2. "
+                          "Check for a snag or a slipping axis; the run carries on.").arg(t["key"].toString(), ms.isEmpty() ? QString("unknown") : ms["IsTracking"].toBool() ? "true" : "false"));
+            }
+            if (trailedFrames >= 2 && regotos < 3) {
                 call("sequence", {{"action", "stop"}, {"reason", "trailed stars: re-centring"}});
+                // a mount left with tracking off (an alt-az goto's EnableTracking false outlived a sky reference hop, 2026-11-29) trails at the sidereal rate
+                const QJsonObject ms = call("mount_status", {{"fresh", true}}, 15000)["mount"].toObject();
+                if (!ms.isEmpty() && !ms["IsTracking"].toBool(true)) runLog("tracking_on", {{"target", t["key"]}, {"ok", call("tracking", {{"enabled", true}})["ok"]}, {"why", "trailed stars and IsTracking false"}});
                 const QJsonObject g = call("goto", {{"ra_hours", t["ra_hours"]}, {"dec_deg", t["dec_deg"]}, {"timeout", 240}}, 300000);
                 runLog("regoto", {{"target", t["key"]}, {"why", "trailed stars (mount not tracking correctly)"}, {"ok", g["ok"]}, {"count", ++regotos}});
                 trailedFrames = 0; call("set", {{"exposure", 0.5}, {"iso", iso}}); startSeq(exposure, iso, endUtc, true); lastTick = now; continue;
@@ -1475,6 +1582,21 @@ RunResult runTarget(const QJsonObject& t, const QDateTime& endUtc, int depth, bo
         const bool undecided = lastV == "defocused" && !defocusIsCloud;                // focus or cloud, not known until the sweep: leave the cloud timer as it is
         if (probing) { if (!cloudSince.isValid()) cloudSince = now; cloudMinTotal += lastTick.secsTo(now) / 60.0; } else if (!undecided) cloudSince = QDateTime();
         lastTick = now;
+        dewWatch(t);
+        // a sky reference hop on a target that fills the field (--sky-ref-size, 50 arcmin, the field's short side; 75 until 2026-11-24, when only M44 qualified
+        // and the Double Cluster and M81 + M82, 60 arcmin, did not): at the first good frame, then every --sky-ref minutes of the block
+        if (g_run.skyRefMin > 0 && t["size_arcmin"].toDouble() >= g_run.skyRefSize && !probing && (lastV == "clear" || lastV == "hazy" || lastV == "moon_glow")
+            && (!lastSkyRef.isValid() || lastSkyRef.secsTo(now) >= g_run.skyRefMin * 60) && now.secsTo(endUtc) > 600) {
+            lastSkyRef = now;
+            const double e = s["exposure"].toDouble(exposure);
+            call("sequence", {{"action", "stop"}, {"reason", "sky reference"}}); call("stack", {}, 60000);
+            const QJsonObject h = skyRefHop(t, e, iso);
+            runLog("sky_ref", {{"target", t["key"]}, {"ok", h["ok"]}, {"frames", h["frames"]}, {"exposure", e}, {"alt_deg", h["alt_deg"]}, {"daz_deg", h["daz_deg"]}, {"separation_deg", h["separation_deg"]}, {"error", h["error"]}});
+            r = slewTo(t, exposure, iso);
+            if (!r["ok"].toBool()) { g_run.current = outer; return backupOrSkip(t, endUtc, depth, "goto failed after a sky reference: " + r["error"].toString()); }
+            if (!startSeq(exposure, iso, endUtc, true)) { const QString cb = recoverCapture("the sequence would not start after a sky reference"); if (!cb.isEmpty()) return captureFailed(cb); }
+            continue;
+        }
         // a high ISO whose dark baseline was never learned reads as cloud on a clear forecast: fall back once to ISO 200
         if (!g_run.isoFallbackDone && iso > 200 && s["frames"].toInt() >= 6 && s["good"].toInt() == 0 && !obstructed) {
             QVector<Weather::Hour> hrs; Weather::fetch(g_run.o.site.latDeg, g_run.o.site.lonDeg, 2, 60, originDataDir(), &hrs);
@@ -1533,6 +1655,17 @@ void mailRunSummary(const QString& outcome, const QString& night)
     note({{"summary_mail", r["ok"]}, {"error", r["error"]}});
 }
 
+// The run calls the survey itself in twilight: g_surveyInRun lets it past the "a run holds the telescope" refusal, g_surveyAbort is asked before each sample
+// (the run's stop, replan and rain checks) and keeps run_state.json fresh.
+bool g_surveyInRun = false;
+std::function<bool()> g_surveyAbort;
+QJsonObject cmdSurvey(const Parsed& p, const Cmd& c);
+QJsonObject cmdPlanets(const Parsed& p, const Cmd& c);
+bool g_planetsInRun = false;
+QString flatsRequestPath();
+QJsonObject darkSkyCheck(const Astro::Site& site, const QString& horizonFile, double maxMinutes);
+const Cmd* findCmd(const QString& name) { for (const Cmd& k : commands()) if (k.name == name) return &k; return nullptr; }
+
 QJsonObject cmdRun(const Parsed& p, const Cmd& c)
 {
     if (!p.v.contains("dry-run") && !p.v.contains("unattended")) return failure("run takes over the night and slews the telescope; add --unattended to confirm (or --dry-run to see the plan)");
@@ -1549,7 +1682,7 @@ QJsonObject cmdRun(const Parsed& p, const Cmd& c)
     g_run = RunState();
     g_run.o = o; g_run.zone = QTimeZone(o.timeZone.toUtf8()); g_run.darkEnd = parseZ(S["dark_end"].toString());
     g_stopForRain = p.v.contains("stop-for-rain"); g_run.mail = p.v.contains("mail");
-    g_run.maxExposure = num(p, c, "max-exposure"); g_run.iso = int(num(p, c, "iso")); g_run.patienceMin = num(p, c, "cloud-patience"); g_run.giveUpMin = num(p, c, "give-up");
+    g_run.maxExposure = num(p, c, "max-exposure"); g_run.iso = int(num(p, c, "iso")); g_run.patienceMin = num(p, c, "cloud-patience"); g_run.giveUpMin = num(p, c, "give-up"); g_run.skyRefMin = num(p, c, "sky-ref"); g_run.skyRefSize = num(p, c, "sky-ref-size");
     g_run.host = p.v.contains("connect") ? str(p, "connect") : call("status", {}, 10000)["host"].toString();
     g_run.logPath = originDataDir() + "/run_" + S["night"].toString().remove('-') + ".jsonl";
     g_run.args = p; g_run.cmd = &c; g_run.night = S["night"].toString(); g_run.plan = S["plan"].toArray();
@@ -1576,6 +1709,28 @@ QJsonObject cmdRun(const Parsed& p, const Cmd& c)
         return RunResult::Done;
     };
     auto idle = [&](const QString& why) { g_run.current = {{"waiting", why}}; writeRunState("waiting"); };
+    // planets in a twilight window (see planets): until `until`, with the run's control requests honoured between frames
+    const QString tpMode = str(p, "twilight-planets", "on");
+    auto twilightPlanets = [&](const char* which, const QDateTime& until) {
+        const Cmd* pc = findCmd("planets");
+        const double minutes = QDateTime::currentDateTimeUtc().secsTo(until) / 60.0;
+        if (!pc || minutes < 3) return;
+        QStringList a{"--max-minutes", QString::number(minutes - 2, 'f', 1)};
+        for (const char* k : {"planets", "planet-sun", "horizon", "lat", "lon"}) if (p.v.contains(k)) a << QString("--") + k << str(p, k);
+        const Parsed pp = parseArgs(*pc, a);
+        if (!pp.error.isEmpty()) { runLog("twilight_planets", {{"window", which}, {"error", pp.error}}); return; }
+        g_run.current = {{"planets", QString("%1 twilight planets until %2").arg(which, until.toTimeZone(g_run.zone).toString("HH:mm"))}};
+        writeRunState("planets"); runLog("twilight_planets_start", {{"window", which}, {"until", until.toString(Qt::ISODate)}});
+        g_planetsInRun = true;
+        g_surveyAbort = [&]() { writeRunState("planets"); const RunResult r = between(); return g_run.stop || g_run.replan || r == RunResult::Rain || r == RunResult::Failed || QDateTime::currentDateTimeUtc() >= until; };
+        const QJsonObject pr = cmdPlanets(pp, *pc);
+        g_planetsInRun = false; g_surveyAbort = nullptr;
+        QJsonArray brief; for (const QJsonValue& v : pr["shot"].toArray()) { const QJsonObject x = v.toObject(); brief.append(QJsonObject{{"name", x["name"]}, {"frames", x["frames"]}, {"exposure_s", x["exposure_s"]}, {"error", x["error"]}}); }
+        runLog("twilight_planets", {{"window", which}, {"ok", pr["ok"]}, {"error", pr["error"]}, {"shot", brief}, {"skipped", pr["skipped"]}});
+    };
+    const QJsonObject tpWin = S["twilight_planets"].toObject();
+    // the slew guard is the Sun at -12 for deep-sky work; planets may go earlier, but never before a clock-time --not-before
+    auto clockAllows = [&]() { const QString nb = str(p, "not-before", "dusk"); return !nb.contains(':') || tooEarlyToSlew(nb, g_run.o.site).isEmpty(); };
 
     RunResult res = RunResult::Done;
     for (int i = 0; i < g_run.plan.size() && !g_run.stop; ++i) {
@@ -1599,6 +1754,40 @@ QJsonObject cmdRun(const Parsed& p, const Cmd& c)
         if (now >= end) continue;
         bool restart = false;
         while (now < start && now < g_run.darkEnd) {
+            const double leftMin = now.secsTo(start) / 60.0;
+            // dusk planets: once, while the Sun is inside the planet window (the survey takes the rest of the twilight from -12 on)
+            static bool duskPlanets = false;
+            if (!duskPlanets && (tpMode == "on" || tpMode == "dusk") && tpWin["dusk"].toObject().contains("end") && clockAllows()) {
+                const QJsonObject w = tpWin["dusk"].toObject(); const QDateTime ws = parseZ(w["start"].toString()), we = std::min(parseZ(w["end"].toString()), start.addSecs(-4 * 60));
+                if (now >= we || w["planets"].toArray().isEmpty()) duskPlanets = true;
+                else if (now >= ws) {
+                    duskPlanets = true; twilightPlanets("dusk", we); now = QDateTime::currentDateTimeUtc();
+                    if (g_run.stop || g_run.replan) { restart = true; break; }
+                    continue;
+                }
+            }
+            // twilight survey: once a night, as soon as the slew guard allows, when at least 8 minutes are left before the block
+            static bool surveyed = false;
+            if (!surveyed && str(p, "twilight-survey", "on") != "off" && leftMin >= 8 && tooEarlyToSlew(str(p, "not-before", "dusk"), g_run.o.site).isEmpty()) {
+                surveyed = true;
+                const Cmd* sc = findCmd("survey");
+                const double minutes = leftMin - 4;                                     // 4 minutes in hand for the slew to the first target
+                const int samples = std::clamp(int(minutes / 1.4), 3, 30);              // a sample is a goto and two or three short frames: ~1.4 min
+                Parsed sp = sc ? parseArgs(*sc, {"--max-minutes", QString::number(minutes, 'f', 1), "--samples", QString::number(samples)}) : Parsed{};
+                if (sc && sp.error.isEmpty()) {
+                    g_run.current = {{"surveying", QString("twilight obstruction survey, %1 places, until %2").arg(samples).arg(now.addSecs(qint64(minutes * 60)).toTimeZone(g_run.zone).toString("HH:mm"))}};
+                    writeRunState("surveying"); runLog("twilight_survey_start", {{"samples", samples}, {"max_minutes", minutes}});
+                    g_surveyInRun = true;
+                    g_surveyAbort = [&]() { writeRunState("surveying"); const RunResult r = between(); return g_run.stop || g_run.replan || r == RunResult::Rain || r == RunResult::Failed; };
+                    const QJsonObject sv = cmdSurvey(sp, *sc);
+                    g_surveyInRun = false; g_surveyAbort = nullptr;
+                    runLog("twilight_survey", {{"ok", sv["ok"]}, {"sampled", sv["sampled"]}, {"obstructed", sv["obstructed"]}, {"error", sv["error"]}, {"file", "survey_" + QString(g_run.night).remove('-') + ".json"}});
+                    if (sv["ok"].toBool() && sv["obstructed"].toInt() > 0) g_run.replan = true;   // new obstruction evidence: plan the rest of the night again
+                    now = QDateTime::currentDateTimeUtc();
+                    if (g_run.stop || g_run.replan) { restart = true; break; }
+                    continue;
+                }
+            }
             idle(QString("next block %1 at %2").arg(b["key"].toString(), start.toTimeZone(g_run.zone).toString("HH:mm")));
             sleepMs(30000); res = between(); now = QDateTime::currentDateTimeUtc();
             if (g_run.stop || g_run.replan || res == RunResult::Rain || res == RunResult::Failed) { restart = true; break; }
@@ -1611,6 +1800,28 @@ QJsonObject cmdRun(const Parsed& p, const Cmd& c)
         if (g_run.stop) break;
         if (g_run.replan) { --i; continue; }
         if (now >= g_run.darkEnd) break;
+        {   // dark-sky check: the first block of a moonless night, when the last check is old enough
+            static bool darkChecked = false;
+            const QDateTime t = QDateTime::currentDateTimeUtc();
+            const bool moonless = Astro::moonAltitude(g_run.o.site, t) < -5 && Astro::moonAltitude(g_run.o.site, t.addSecs(900)) < -5;
+            const bool sunDown = Astro::altAz(Astro::sunPosition(t), g_run.o.site, t).alt < -18;
+            if (!darkChecked && str(p, "dark-sky-check", "off") == "on" && moonless && sunDown && t.secsTo(end) > 30 * 60) {
+                darkChecked = true;
+                QDate last; for (const QFileInfo& fi : QDir(originDataDir()).entryInfoList({"sky_survey_*.json"}, QDir::Files))
+                    { const QDate d = QDate::fromString(fi.baseName().section('_', -1), "yyyyMMdd"); if (d.isValid() && (!last.isValid() || d > last)) last = d; }
+                const QDate tonight = QDate::fromString(g_run.night, Qt::ISODate);
+                if (!last.isValid() || last.daysTo(tonight) >= num(p, c, "dark-sky-every")) {
+                    g_run.current = {{"surveying", "dark-sky check of the glare map, ~6 min"}}; writeRunState("surveying"); runLog("dark_sky_check_start", {{"last", last.toString(Qt::ISODate)}});
+                    g_surveyAbort = [&]() { writeRunState("surveying"); const RunResult r = between(); return g_run.stop || g_run.replan || r == RunResult::Rain || r == RunResult::Failed; };
+                    const QJsonObject dc = darkSkyCheck(g_run.o.site, g_run.o.horizonFile, 7);
+                    g_surveyAbort = nullptr;
+                    runLog("dark_sky_check", {{"ok", dc["ok"]}, {"recorded", dc["recorded"]}, {"error", dc["error"]}, {"skipped", dc["skipped"]}, {"file", "sky_survey_" + QString(g_run.night).remove('-') + ".json"}});
+                    if (dc["recorded"].toInt() > 0) g_run.replan = true;     // the glare map may have changed: plan the rest of the night again
+                    if (g_run.stop) break;
+                    if (g_run.replan) { --i; continue; }
+                }
+            }
+        }
         g_run.tried = QStringList{b["key"].toString()};
         res = runTarget(b, end, 0);
         ++g_run.blocksDone;
@@ -1626,6 +1837,17 @@ QJsonObject cmdRun(const Parsed& p, const Cmd& c)
         if (g_run.replan) { --i; continue; }
         g_run.tried.clear();
     }
+    if (res == RunResult::Done && !g_run.stop && (tpMode == "on" || tpMode == "dawn") && tpWin["dawn"].toObject().contains("start") && !tpWin["dawn"].toObject()["planets"].toArray().isEmpty()) {
+        // dawn planets: after the last block, from the low end of the window; with dawn flats pending only the first half (to about -9 deg), the flats need the rest
+        const QJsonObject w = tpWin["dawn"].toObject(); const QDateTime ws = parseZ(w["start"].toString()); QDateTime we = parseZ(w["end"].toString());
+        if (!readJsonFile(flatsRequestPath()).isEmpty()) we = ws.addSecs(ws.secsTo(we) / 2);
+        while (QDateTime::currentDateTimeUtc() < ws && QDateTime::currentDateTimeUtc() < we && !g_run.stop) {
+            idle(QString("dawn planets from %1").arg(ws.toTimeZone(g_run.zone).toString("HH:mm")));
+            sleepMs(30000); const RunResult r = between(); if (r == RunResult::Rain || r == RunResult::Failed) { res = r; break; }
+        }
+        if (res == RunResult::Done && !g_run.stop && QDateTime::currentDateTimeUtc() < we) twilightPlanets("dawn", we);
+    }
+    if (res == RunResult::Done && !g_run.stop) { const QJsonObject fl = dawnFlats(); if (!fl.isEmpty()) note({{"dawn_flats", fl}}); }
     const bool parkIt = !g_run.stop || readJsonFile(controlPath())["park"].toBool(true);
     const QJsonObject park = parkIt ? cmdPark() : QJsonObject{{"ok", true}, {"skipped", "stopped from OriginWatch without parking"}};
     const QString outcome = g_run.stop ? "stopped" : res == RunResult::Done ? "complete" : res == RunResult::Rain ? "rain" : "failed";
@@ -1654,20 +1876,11 @@ bool readAltAz(double* altDeg, double* azDeg)
     return true;
 }
 
-Astro::Equatorial altAzToJ2000(double altDeg, double azDeg, const Astro::Site& site, const QDateTime& utc)
-{
-    const double r = M_PI / 180.0, a = altDeg * r, A = azDeg * r, phi = site.latDeg * r;
-    const double sinDec = std::sin(a) * std::sin(phi) + std::cos(a) * std::cos(phi) * std::cos(A), dec = std::asin(std::clamp(sinDec, -1.0, 1.0));
-    const double H = std::atan2(-std::sin(A) * std::cos(a), std::sin(a) * std::cos(phi) - std::cos(a) * std::sin(phi) * std::cos(A));
-    const double jd = Astro::julianDate(utc);
-    double ra = std::fmod(Astro::lstDegrees(jd, site.lonDeg) - H / r + 720.0, 360.0);
-    return Astro::precess({ra / 15.0, dec / r}, jd, 2451545.0);
-}
 
 QJsonObject gotoAltAz(double alt, double az, const Astro::Site& site, int timeoutS)
 {
     const QDateTime now = QDateTime::currentDateTimeUtc();
-    const Astro::Equatorial eq = altAzToJ2000(alt, az, site, now);
+    const Astro::Equatorial eq = Astro::altAzToJ2000(alt, az, site, now);
     const Astro::AltAz chk = Astro::altAz(eq, site, now);               // round trip: must land on the requested position
     if (std::abs(chk.alt - alt) > 0.1 || std::abs(std::remainder(chk.az - az, 360.0)) > 0.1) return failure(QString("alt/az conversion check failed (%1,%2 -> %3,%4)").arg(alt).arg(az).arg(chk.alt).arg(chk.az));
     if (alt < 20) return failure("refusing a target below 20 deg altitude");
@@ -1752,6 +1965,166 @@ QJsonObject cmdGotoBody(const Parsed& p, const Cmd& c)
     QJsonObject r = call("goto", {{"ra_hours", b.eq.raHours}, {"dec_deg", b.eq.decDeg}, {"timeout", timeoutS}}, (timeoutS + 60) * 1000);
     r["body"] = bodyJson(name, site, now); r["ra_hours"] = b.eq.raHours; r["dec_deg"] = b.eq.decDeg;
     return r;
+}
+
+// ---------------------------------------------------------------------------------------------------------------------------------------
+// planets: short frames of the bright planets, for the twilight the deep-sky plan cannot use. At the RASA's 1.48"/px a planet is small (Jupiter ~30 px,
+// Mars ~6-10 px), so this is a record shot with the moons, not high-resolution work. 12 Dec 2026 by hand: Jupiter at 3 ms ISO 100 peaked at 33,700 ADU
+// unsaturated and showed belts faintly; at 0.5 s two moons showed beside the overexposed disc; Mars at 2 ms was a dot.
+// ---------------------------------------------------------------------------------------------------------------------------------------
+namespace {
+// the brightest spot of a raw frame and the sky level: the peak is the largest 2x2 minimum (a single hot pixel cannot make it), `rawPeak` the largest single
+// value within 4 px of it (for saturation). False when the file cannot be read.
+bool planetSpot(const QString& path, double* peak, double* rawPeak, int* px, int* py, double* sky, int* w, int* h)
+{
+    QFile f(path); if (!f.open(QIODevice::ReadOnly)) return false;
+    const QByteArray d = f.readAll();
+    int nx = 0, ny = 0, bitpix = 0; double bzero = 0; qsizetype off = -1;
+    for (qsizetype i = 0; i + 80 <= d.size(); i += 80) {
+        const QByteArray card = d.mid(i, 80); const QByteArray k = card.left(8).trimmed();
+        auto val = [&] { return card.mid(10).split('/').value(0).trimmed().toDouble(); };
+        if (k == "NAXIS1") nx = int(val()); else if (k == "NAXIS2") ny = int(val()); else if (k == "BITPIX") bitpix = int(val()); else if (k == "BZERO") bzero = val();
+        else if (k == "END") { off = (i / 2880 + 1) * 2880; break; }
+    }
+    if (off < 0 || bitpix != 16 || nx < 4 || ny < 4 || off + qsizetype(nx) * ny * 2 > d.size()) return false;
+    const uchar* b = reinterpret_cast<const uchar*>(d.constData() + off);
+    auto at = [&](int x, int y) { const uchar* q = b + (qsizetype(y) * nx + x) * 2; return double(qint16((q[0] << 8) | q[1])) + bzero; };
+    double best = -1; int bx = 0, by = 0; std::vector<float> samp;
+    for (int y = 0; y + 1 < ny; ++y) for (int x = 0; x + 1 < nx; ++x) {
+        const double m = std::min(std::min(at(x, y), at(x + 1, y)), std::min(at(x, y + 1), at(x + 1, y + 1)));
+        if (m > best) { best = m; bx = x; by = y; }
+        if (((y * nx + x) % 997) == 0) samp.push_back(float(at(x, y)));
+    }
+    double raw = 0; for (int y = std::max(0, by - 4); y <= std::min(ny - 1, by + 4); ++y) for (int x = std::max(0, bx - 4); x <= std::min(nx - 1, bx + 4); ++x) raw = std::max(raw, at(x, y));
+    std::nth_element(samp.begin(), samp.begin() + samp.size() / 2, samp.end());
+    *peak = best; *rawPeak = raw; *px = bx; *py = by; *sky = samp[samp.size() / 2]; *w = nx; *h = ny;
+    return true;
+}
+}
+
+bool runActive();
+QJsonObject cmdPlanets(const Parsed& p, const Cmd& c)
+{
+    if (p.v.contains("measure")) {
+        double pk, raw, sky; int x, y, w, h;
+        if (!planetSpot(str(p, "measure"), &pk, &raw, &x, &y, &sky, &w, &h)) return failure("cannot read " + str(p, "measure") + " (16-bit FITS expected)");
+        return {{"ok", true}, {"peak", pk}, {"raw_peak", raw}, {"sky", sky}, {"x", x}, {"y", y}, {"offset_px", QJsonArray{x - w / 2, y - h / 2}}, {"saturated", raw >= 0.95 * 65535}};
+    }
+    if (!Ephemeris::available()) return failure("SPICE is not active: " + Ephemeris::description());
+    Planner::Options o = plannerOptions(p, c); o.date = Planner::currentNightDate(o.timeZone); o.weather.clear();
+    if (p.v.contains("names")) { o.planets = str(p, "names").toLower().split(',', Qt::SkipEmptyParts); for (QString& x : o.planets) x = x.trimmed(); }
+    if (o.planets.isEmpty()) return failure("no planets asked for");
+    const QDateTime t0 = QDateTime::currentDateTimeUtc();
+    const QString night = o.date.toString(Qt::ISODate);
+    // the order: the window we are in (or the nearer one) gives each planet's time up there; the one that leaves first goes first, and one that is not up
+    // yet is waited for when its time comes within --max-minutes. Planets the window does not list follow in the order given, if they are up.
+    const QJsonObject tp = Planner::twilightPlanets(o);
+    QMap<QString, QDateTime> upFrom; QStringList order;
+    for (const char* k : {"dusk", "dawn"}) {
+        const QJsonObject w = tp[k].toObject(); if (!w.contains("start")) continue;
+        if (t0 < parseZ(w["start"].toString()).addSecs(-3 * 3600) || t0 > parseZ(w["end"].toString()).addSecs(3600)) continue;
+        for (const QJsonValue& v : w["planets"].toArray()) { const QString n = v.toObject()["name"].toString(); if (o.planets.contains(n) && !order.contains(n)) { order << n; upFrom[n] = parseZ(v.toObject()["from"].toString()); } }
+    }
+    for (const QString& n : o.planets) if (!order.contains(n) && n != "sun") order << n;
+    const QDateTime deadline = t0.addSecs(qint64(num(p, c, "max-minutes") * 60));
+    auto placed = [&](const QString& n, const QDateTime& t, QString* why) {     // 20 deg is goto-body's floor; the window also held the horizon profile
+        const QJsonObject b = bodyJson(n, o.site, t);
+        if (!b["ok"].toBool()) { *why = "unknown body"; return false; }
+        if (b["alt_deg"].toDouble() < 20) { *why = QString("altitude %1 deg").arg(b["alt_deg"].toDouble(), 0, 'f', 0); return false; }
+        if (b["elongation_deg"].toDouble() < 10) { *why = "within 10 deg of the Sun"; return false; }
+        return true;
+    };
+    QJsonArray todo, skipped; QStringList pending;
+    for (const QString& n : order) {
+        QString why;
+        if (placed(n, t0, &why)) { todo.append(n); pending << n; }
+        else if (upFrom.contains(n) && upFrom[n] > t0 && upFrom[n] < deadline) { todo.append(QString("%1 (from %2 UTC)").arg(n, upFrom[n].toString("HH:mm"))); pending << n; }
+        else skipped.append(QJsonObject{{"name", n}, {"why", why}});
+    }
+    if (p.v.contains("dry-run")) return {{"ok", true}, {"dry_run", true}, {"night", night}, {"shoot", todo}, {"skipped", skipped}, {"twilight_planets", tp}};
+    if (pending.isEmpty()) return {{"ok", true}, {"shot", QJsonArray()}, {"skipped", skipped}, {"note", "no planet is up"}};
+    if (Astro::altAz(Astro::sunPosition(t0), o.site, t0).alt > -3) return failure("the Sun is barely below the horizon; refusing to slew for planets");
+    { QProcess pg; pg.start("pgrep", {"-x", "CelestronOrigin"}); pg.waitForFinished(3000); if (pg.exitCode() == 0) return failure("the GUI app is running; it holds the telescope"); }
+    if (!g_planetsInRun && runActive()) return failure("an unattended run is in progress; it holds the telescope (it shoots the planets itself in twilight)");
+    if (!call("status", {}, 10000)["connected"].toBool()) return failure("the daemon is not connected to the telescope");
+    if (const QString who = telescopeIdentityProblem(); !who.isEmpty()) return failure(who);
+    if (!initialised()) return failure("the telescope is not initialised (mount not aligned, or TaskController not ready); initialize first");
+
+    // starting exposures at ISO 100 (scaled for another ISO), from the 12 Dec frames and the planets' relative surface brightness
+    static const QMap<QString, double> start{{"mercury", 0.002}, {"venus", 0.001}, {"mars", 0.002}, {"jupiter", 0.003}, {"saturn", 0.01}, {"uranus", 0.05}, {"neptune", 0.12}, {"pluto", 2.0}, {"moon", 0.001}};
+    static const QMap<QString, double> moons{{"jupiter", 0.4}, {"saturn", 1.5}};
+    const int iso = int(num(p, c, "iso")), frames = std::max(1, int(num(p, c, "frames"))), moonFrames = std::max(0, int(num(p, c, "moon-frames")));
+    const double isoScale = 100.0 / iso, black = 4985, full = 65535, aim = black + 0.4 * (full - black);
+    QJsonArray shot;
+    while (!pending.isEmpty()) {
+        if (QDateTime::currentDateTimeUtc() >= deadline) { note({{"planets", "out of time; stopping"}}); break; }
+        if (g_surveyAbort && g_surveyAbort()) { note({{"planets", "the run needs the telescope; stopping"}}); break; }
+        QString n, why;
+        for (const QString& k : pending) if (placed(k, QDateTime::currentDateTimeUtc(), &why)) { n = k; break; }
+        if (n.isEmpty()) {                                                    // none up now: wait for the next one the window promises, if it comes in time
+            QDateTime next; for (const QString& k : pending) if (upFrom.contains(k) && upFrom[k] > QDateTime::currentDateTimeUtc() && (!next.isValid() || upFrom[k] < next)) next = upFrom[k];
+            if (!next.isValid() || next >= deadline) { for (const QString& k : pending) skipped.append(QJsonObject{{"name", k}, {"why", "not placed in time"}}); break; }
+            note({{"planets", "waiting"}, {"until", next.toString(Qt::ISODate)}, {"for", QJsonArray::fromStringList(pending)}});
+            sleepMs(int(std::clamp(QDateTime::currentDateTimeUtc().msecsTo(next), qint64(5000), qint64(30000))));
+            for (const QString& k : pending) if (upFrom.contains(k) && upFrom[k] <= QDateTime::currentDateTimeUtc() && !placed(k, QDateTime::currentDateTimeUtc(), &why)) upFrom[k] = upFrom[k].addSecs(120);
+            continue;
+        }
+        pending.removeAll(n);
+        QJsonObject r{{"name", n}};
+        const QDateTime now = QDateTime::currentDateTimeUtc();
+        Astro::BodyView b; Astro::bodyPosition(n, o.site, now, &b);
+        const Astro::AltAz aa = Astro::altAz(b.eq, o.site, now);
+        if (aa.alt < 20 || Astro::separationDeg(b.eq, Astro::sunPosition(now)) < 10) { r["error"] = "no longer placed (low, or near the Sun)"; shot.append(r); continue; }
+        r["alt"] = std::round(aa.alt); r["az"] = std::round(aa.az);
+        note({{"planets", "goto"}, {"name", n}, {"alt", r["alt"]}, {"az", r["az"]}});
+        const QJsonObject g = call("goto", {{"ra_hours", b.eq.raHours}, {"dec_deg", b.eq.decDeg}, {"timeout", 240}}, 300000);
+        if (!g["ok"].toBool()) { r["error"] = "goto failed: " + g["error"].toString(); shot.append(r); note({{"planets", "goto failed"}, {"at", r}}); continue; }
+        const QString dir = originDataDir() + "/planets/" + night + "/" + n; QDir().mkpath(dir);
+        auto snap = [&](double e, double* pk, double* raw, int* x, int* y, double* sky, int* w, int* h) -> QString {
+            const QJsonObject s = call("snapshot", {{"dir", dir}, {"exposure", e}, {"iso", iso}, {"binning", 1}, {"timeout", int(e) + 40}}, (int(e) + 90) * 1000);
+            if (!s["ok"].toBool() || !s["path"].toString().endsWith(".fits", Qt::CaseInsensitive)) return QString();
+            return planetSpot(s["path"].toString(), pk, raw, x, y, sky, w, h) ? s["path"].toString() : QString();
+        };
+        // find the exposure: the disc at about 40% of full scale, no pixel saturated; a planet that never stands out is behind cloud or a tree
+        double e = start.value(n, 0.01) * isoScale, pk = 0, raw = 0, sky = black; int x = 0, y = 0, w = 1, h = 1; bool found = false;
+        QJsonArray tries;
+        for (int k = 0; k < 6; ++k) {
+            e = std::clamp(e, 0.001, 4.0);
+            const QString f = snap(e, &pk, &raw, &x, &y, &sky, &w, &h);
+            if (f.isEmpty()) { tries.append(QJsonObject{{"exposure_s", e}, {"error", "snapshot failed"}}); continue; }
+            tries.append(QJsonObject{{"exposure_s", e}, {"peak", std::round(pk)}, {"raw_peak", std::round(raw)}, {"sky", std::round(sky)}, {"x", x}, {"y", y}});
+            const double sig = pk - sky;
+            if (raw >= 0.95 * full) { if (e <= 0.001) { found = true; break; } e /= 3; continue; }
+            if (sig < 400) { e *= 4; continue; }
+            found = true;
+            const double next = e * (aim - sky) / std::max(sig, 1.0);
+            if (std::abs(std::log(next / e)) < std::log(1.6)) break;
+            e = next;
+        }
+        r["exposure_tries"] = tries;
+        if (!found) { r["error"] = "the planet did not stand out of the sky (cloud, or something in the way)"; shot.append(r); note({{"planets", "not found"}, {"at", r}}); continue; }
+        r["exposure_s"] = e; r["iso"] = iso; r["offset_px"] = QJsonArray{x - w / 2, y - h / 2};
+        int ok = 0; double sumPk = 0;
+        for (int k = 0; k < frames; ++k) {
+            if (g_surveyAbort && k % 5 == 4 && g_surveyAbort()) break;
+            double fpk, fraw, fsky; int fx, fy, fw, fh;
+            if (!snap(e, &fpk, &fraw, &fx, &fy, &fsky, &fw, &fh).isEmpty()) { ++ok; sumPk += fpk; sky = fsky; }
+        }
+        r["frames"] = ok; if (ok) r["mean_peak"] = std::round(sumPk / ok);
+        if (moons.contains(n) && moonFrames > 0) {
+            // the moons are stars of mag 5-9 next to an overexposed disc; keep the twilight sky under ~20,000 ADU above black
+            const double skyRate = std::max(1.0, (sky - black) / e);
+            const double me = std::clamp(std::min(moons[n] * isoScale, 20000 / skyRate), e, 4.0);
+            int mk = 0; for (int k = 0; k < moonFrames; ++k) { double a1, a2, a3; int b1, b2, b3, b4; if (!snap(me, &a1, &a2, &b1, &b2, &a3, &b3, &b4).isEmpty()) ++mk; }
+            r["moon_frames"] = mk; r["moon_exposure_s"] = me;
+        }
+        r["dir"] = dir;
+        shot.append(r); note({{"planets", "done"}, {"at", r}});
+    }
+    QJsonObject res{{"ok", true}, {"night", night}, {"shot", shot}, {"skipped", skipped}};
+    QFile lf(originDataDir() + "/planets/planets_" + QString(night).remove('-') + ".jsonl");
+    if (lf.open(QIODevice::Append)) lf.write(QJsonDocument(QJsonObject{{"utc", t0.toString(Qt::ISODate)}, {"result", res}}).toJson(QJsonDocument::Compact) + "\n");
+    return res;
 }
 
 // ---------------------------------------------------------------------------------------------------------------------------------------
@@ -2254,12 +2627,26 @@ QJsonObject cmdExtras(const Parsed& p, const Cmd& c)
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // flats: frames of a uniformly lit sky at the current pointing, exposure adapted to a fixed signal level, then analysed (FlatAnalyzer). No motion.
 // ---------------------------------------------------------------------------------------------------------------------------------------
+QString flatsRequestPath() { return QDir::homePath() + "/.config/origin/flats_request.json"; }
+
 QJsonObject cmdFlats(const Parsed& p, const Cmd& c)
 {
+    if (p.v.contains("cancel")) { const bool had = QFile::remove(flatsRequestPath()); return {{"ok", true}, {"cancelled", had}}; }
+    if (p.v.contains("pending")) { const QJsonObject r = readJsonFile(flatsRequestPath()); return {{"ok", true}, {"pending", r.isEmpty() ? QJsonValue(false) : QJsonValue(r)}}; }
+    if (p.v.contains("next-dawn")) {
+        QJsonObject r{{"requested", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}, {"frames", int(num(p, c, "frames"))}, {"target_adu", num(p, c, "target-adu")}, {"max_exposure", num(p, c, "max-exposure")}};
+        if (p.v.contains("iso")) r["iso"] = int(num(p, c, "iso"));             // otherwise the run's own ISO, so they match the lights
+        if (p.v.contains("tag")) r["tag"] = str(p, "tag");
+        if (p.v.contains("no-keep")) r["no_keep"] = true;
+        QDir().mkpath(QFileInfo(flatsRequestPath()).absolutePath());
+        QSaveFile f(flatsRequestPath()); if (!(f.open(QIODevice::WriteOnly) && f.write(QJsonDocument(r).toJson()) > 0 && f.commit())) return failure("cannot write " + flatsRequestPath());
+        return {{"ok", true}, {"remembered", r}, {"file", flatsRequestPath()}, {"note", "taken at the end of the next unattended run that lasts until dawn"}};
+    }
     if (!call("status", {}, 10000)["connected"].toBool()) return failure("the daemon is not connected to the telescope");
     if (call("sequence", {{"action", "status"}}, 10000)["status"].toObject()["active"].toBool()) return failure("a sequence is running");
     const int n = std::max(2, int(num(p, c, "frames"))), iso = int(num(p, c, "iso")); const double target = num(p, c, "target-adu"), maxExp = num(p, c, "max-exposure");
-    const QString tag = p.v.contains("tag") ? str(p, "tag") : QString("iso%1_%2").arg(iso).arg(QDateTime::currentDateTime().toString("yyyyMMdd_HHmm"));
+    const QString filt = call("filter", {}, 10000)["filter"].toString().toLower().remove(QRegularExpression("[^a-z0-9]"));    // flats belong to a filter: it leads the default tag
+    const QString tag = p.v.contains("tag") ? str(p, "tag") : QString("%1iso%2_%3").arg(filt.isEmpty() ? QString() : filt + "_").arg(iso).arg(QDateTime::currentDateTime().toString("yyyyMMdd_HHmm"));
     const QString outDir = originDataDir() + "/flats", rawDir = outDir + "/raw_" + tag; QDir().mkpath(rawDir);
     call("manual", {}, 15000);
     double expo = 0.001; QJsonObject fs;
@@ -2287,6 +2674,60 @@ QJsonObject cmdFlats(const Parsed& p, const Cmd& c)
     if (p.v.contains("no-keep")) for (const QString& f : files) QFile::remove(f);
     QFile jf(outDir + "/flats_" + tag + ".json"); if (jf.open(QIODevice::WriteOnly | QIODevice::Truncate)) jf.write(QJsonDocument(r).toJson());
     return r;
+}
+
+// The end of a run that lasted until dawn, with a 'flats --next-dawn' request pending: point 75 deg up opposite the Sun (the flattest twilight sky; the mount is
+// initialised and tracks), probe every 2 minutes with --max-exposure frames until the sky is at least half --target-adu above black, then take the flats as
+// 'flats' does (it follows the brightening sky). The request is removed only when flats were taken; giving up (the Sun at -1 deg first, a failed goto) keeps it
+// for the next night. Returns {} when nothing was pending, else the flats result. The caller parks afterwards.
+QJsonObject dawnFlats()
+{
+    const QJsonObject req = readJsonFile(flatsRequestPath());
+    if (req.isEmpty()) return {};
+    if (QDateTime::currentDateTimeUtc() < g_run.darkEnd.addSecs(-3600)) { runLog("flats_skipped", {{"why", "the run ended more than an hour before dawn"}, {"dark_end", g_run.darkEnd.toString(Qt::ISODate)}}); return {}; }
+    const Astro::Site site = g_run.o.site;
+    auto sun = [&] { const QDateTime t = QDateTime::currentDateTimeUtc(); return Astro::altAz(Astro::sunPosition(t), site, t); };
+    const int iso = req.contains("iso") ? req["iso"].toInt() : g_run.iso;
+    const double target = req["target_adu"].toDouble(20000), maxExp = req["max_exposure"].toDouble(2);
+    auto end = [&](const QJsonObject& r) { runLog("flats_end", {{"ok", r["ok"]}, {"tag", r["tag"]}, {"error", r["error"]}, {"sun_alt", sun().alt}}); return r; };
+    runLog("flats_start", {{"request", req}, {"iso", iso}, {"sun_alt", sun().alt}});
+    g_run.current = {{"flats", "dawn"}}; writeRunState("flats");
+    // autorun counts a run whose run_state.json is 3 minutes old as dead; waiting for the twilight and 'flats' itself take longer than that without a word
+    std::atomic<bool> beat{true};
+    std::thread heart([&beat, st = readJsonFile(originDataDir() + "/run_state.json")]() mutable {
+        for (int k = 0; beat; ++k) {
+            QThread::msleep(1000);
+            if (k % 60 != 59) continue;
+            st["updated"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+            QSaveFile f(originDataDir() + "/run_state.json"); if (f.open(QIODevice::WriteOnly)) { f.write(QJsonDocument(st).toJson()); f.commit(); }
+        }
+    });
+    struct Join { std::atomic<bool>& b; std::thread& t; ~Join() { b = false; t.join(); } } joinHeart{beat, heart};
+    const QJsonObject g = gotoAltAz(75, std::fmod(sun().az + 180, 360), site, 240);
+    if (!g["ok"].toBool()) return end(failure("goto for the flats failed: " + g["error"].toString()));
+    waitIdle(180);
+    call("manual", {}, 15000);
+    const QString probeDir = originDataDir() + "/flats/probe"; QDir().mkpath(probeDir);
+    while (true) {
+        Control k; if (takeControl(&k) && k.action == "stop") { g_run.stop = true; return end(failure("stop requested")); }
+        if (sun().alt > -1) return end(failure("the Sun rose before the sky was bright enough"));
+        const QJsonObject fs = call("frame_stats", {{"exposure", maxExp}, {"iso", iso}, {"binning", 1}, {"target_adu", target}, {"max_exposure", maxExp}, {"dir", probeDir}}, 90000);
+        runLog("flats_probe", {{"ok", fs["ok"]}, {"error", fs["error"]}, {"median_adu", fs["median_adu"]}, {"exposure_s", maxExp}, {"sun_alt", sun().alt}});
+        if (fs["ok"].toBool() && fs["median_adu"].toDouble() - 4985 >= 0.5 * target) break;
+        sleepMs(120000);
+    }
+    for (const QFileInfo& f : QDir(probeDir).entryInfoList(QDir::Files)) QFile::remove(f.absoluteFilePath());
+    const Cmd* fc = nullptr; for (const Cmd& c : commands()) if (c.name == "flats") fc = &c;
+    Parsed fp; fp.v["frames"] = req["frames"].toInt(16); fp.v["iso"] = iso; fp.v["target-adu"] = target; fp.v["max-exposure"] = maxExp;
+    if (req.contains("tag")) fp.v["tag"] = req["tag"].toString();
+    if (req["no_keep"].toBool()) fp.v["no-keep"] = true;
+    QJsonObject r = cmdFlats(fp, *fc);
+    if (r["ok"].toBool()) {
+        QJsonObject rq = req; rq["done"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate); rq["tag"] = r["tag"];
+        QSaveFile f(originDataDir() + "/flats/last_dawn_request.json"); if (f.open(QIODevice::WriteOnly)) { f.write(QJsonDocument(rq).toJson()); f.commit(); }
+        QFile::remove(flatsRequestPath());
+    }
+    return end(r);
 }
 
 QJsonObject cmdFlatAnalyze(const Parsed& p, const Cmd&)
@@ -2375,13 +2816,14 @@ QJsonObject cmdSurvey(const Parsed& p, const Cmd& c)
     if (const QString who = telescopeIdentityProblem(); !who.isEmpty()) return failure(who);
     if (!initialised()) return failure("the telescope is not initialised (mount not aligned, or TaskController not ready); initialize first");
     if (call("sequence", {{"action", "status"}}, 10000)["status"].toObject()["active"].toBool()) return failure("a sequence is running");
-    if (runActive()) return failure("an unattended run is in progress; it holds the telescope");
+    if (!g_surveyInRun && runActive()) return failure("an unattended run is in progress; it holds the telescope");
 
     const QString dir = originDataDir() + "/survey/" + night; QDir().mkpath(dir);
     QJsonArray results; QList<double> rates;
     call("manual", {}, 15000);
     for (const Pt& q : uniq) {
         if (t0.secsTo(QDateTime::currentDateTimeUtc()) > num(p, c, "max-minutes") * 60) { note({{"survey", "out of time; stopping"}}); break; }
+        if (g_surveyAbort && g_surveyAbort()) { note({{"survey", "the run needs the telescope; stopping"}}); break; }
         const QJsonObject g = gotoAltAz(q.alt, q.az, o.site, 240);
         QJsonObject r{{"az", std::round(q.az)}, {"alt", std::round(q.alt)}, {"for", q.what}};
         if (!g["ok"].toBool()) { r["error"] = "goto failed: " + g["error"].toString(); results.append(r); note({{"survey", "goto failed"}, {"at", r}}); continue; }
@@ -2411,7 +2853,11 @@ QJsonObject cmdSurvey(const Parsed& p, const Cmd& c)
         QJsonObject r = rv.toObject();
         if (r.contains("sky_rate")) {
             const double ratio = ref > 0 ? r["sky_rate"].toDouble() / ref : 1.0; r["ratio_to_median"] = std::round(ratio * 100) / 100;
-            QString why; if (ratio < 0.35) why = "much darker than the other samples"; else if (r["spread"].toDouble() > 0.6) why = "frame far from uniform (silhouette)";
+            // the uniformity test needs a bright twilight sky: spread is (p95 - p5) / median above black, and on a dark sky the median is a few hundred ADU, so read noise and stars alone
+            // put every frame over 0.6. The survey can only start at Sun -12 (the slew guard), and on 2026-12-11 it called all 28 places "silhouette", near-zenith frames with 300 stars
+            // included, which went into the obstruction map. Below 2000 ADU of sky only "much darker than the others" counts.
+            const double skyAdu = r["median_adu"].toDouble() - 4985;
+            QString why; if (ratio < 0.35) why = "much darker than the other samples"; else if (skyAdu >= 2000 && r["spread"].toDouble() > 0.6) why = "frame far from uniform (silhouette)";
             r["obstructed"] = !why.isEmpty(); if (!why.isEmpty()) { r["why"] = why; ++blocked; }
             call("sky_note", {{"az", r["az"]}, {"alt", r["alt"]}, {"obstructed", !why.isEmpty()}}, 10000);
         }
@@ -2511,6 +2957,67 @@ QJsonObject cmdSkySurvey(const Parsed& p, const Cmd& c)
     return res;
 }
 
+// darkSkyCheck: the run's light-pollution pass, at the start of a moonless night. Places: the bins the glare map doubts (bright on some night, not yet confirmed or cleared
+// on two), the low south where the winter nebulae cross (az 150-210, 32 deg) and a reference near the zenith. Each gets one 20 s frame (10 s if that saturates; never under
+// 8 s, which read low) and its sky rate goes to the daemon, which records the excess over the dark baseline in the glare map. If the reference itself reads bright the whole
+// sky is hazy or lit and nothing is recorded: a hazy night must not mark the south. Writes sky_survey_<night>.json ("kind": "dark_check").
+QJsonObject darkSkyCheck(const Astro::Site& site, const QString& horizonFile, double maxMinutes)
+{
+    struct Pt { double az, alt; QString why; };
+    QList<Pt> pts{{180, 78, "reference near the zenith"}};
+    QJsonObject bins; { QFile mf(originDataDir() + "/sky_map.json"); if (mf.open(QIODevice::ReadOnly)) bins = QJsonDocument::fromJson(mf.readAll()).object()["bins"].toObject(); }
+    const Glare::Map gm = Glare::map(bins);
+    QList<Glare::Bin> doubt; for (const Glare::Bin& g : gm.bins) if (g.alt < 60 && g.brightNights > 0 && (g.brightNights < 2 || g.normalNights < 2)) doubt.append(g);
+    std::sort(doubt.begin(), doubt.end(), [](const Glare::Bin& a, const Glare::Bin& b) { return a.mean > b.mean; });   // the ones blocking most first
+    for (const Glare::Bin& g : doubt.mid(0, 8)) pts.append({g.az + 5.0, g.alt + 2.5, QString("glare candidate %1 (bright %2 night(s), normal %3)").arg(g.key).arg(g.brightNights).arg(g.normalNights)});
+    for (double az : {150.0, 165.0, 180.0, 195.0, 210.0}) pts.append({az, 32.0, "low south (winter nebulae)"});
+    QList<Pt> use; QJsonArray skipped;
+    for (const Pt& q : pts) {
+        const double lim = horizonMinAlt(horizonFile, q.az, 20);
+        bool dup = false; for (const Pt& u : use) if (std::abs(std::remainder(u.az - q.az, 360.0)) < 6 && std::abs(u.alt - q.alt) < 4) dup = true;
+        if (q.alt < std::max(22.0, lim + 2)) skipped.append(QJsonObject{{"az", q.az}, {"alt", q.alt}, {"why", "below the horizon profile"}}); else if (!dup) use.append(q);
+    }
+    std::stable_sort(use.begin() + 1, use.end(), [](const Pt& a, const Pt& b) { return a.az < b.az; });   // the reference first, then a sweep in azimuth
+    if (!call("status", {}, 10000)["connected"].toBool()) return failure("the daemon is not connected to the telescope");
+    if (!initialised()) return failure("the telescope is not initialised");
+    const QDateTime t0 = QDateTime::currentDateTimeUtc(); const int iso = 800;
+    QJsonArray out; int recorded = 0; bool hazy = false; double refExcess = std::nan("");
+    call("manual", {}, 15000);
+    for (int k = 0; k < use.size(); ++k) {
+        const Pt& q = use[k];
+        if (t0.secsTo(QDateTime::currentDateTimeUtc()) > maxMinutes * 60) { note({{"dark_check", "out of time; stopping"}}); break; }
+        if (g_surveyAbort && g_surveyAbort()) { note({{"dark_check", "the run needs the telescope; stopping"}}); break; }
+        QJsonObject r{{"az", std::round(q.az)}, {"alt", std::round(q.alt)}, {"for", q.why}};
+        const QJsonObject g = gotoAltAz(q.alt, q.az, site, 240);
+        if (!g["ok"].toBool()) { r["error"] = "goto failed: " + g["error"].toString(); out.append(r); continue; }
+        double expo = 20; QJsonObject fs = call("frame_stats", {{"exposure", expo}, {"iso", iso}, {"binning", 1}}, 120000);
+        if (fs["verdict"].toString() == "too_bright") { expo = 10; fs = call("frame_stats", {{"exposure", expo}, {"iso", iso}, {"binning", 1}}, 120000); }
+        if (!fs["ok"].toBool()) { r["error"] = fs["error"]; out.append(r); continue; }
+        const double rate = fs["sky_rate_adu_per_s"].toDouble();
+        r["exposure_s"] = expo; r["sky_rate"] = rate; r["stars"] = fs["stars"]; r["verdict_frame"] = fs["verdict"]; r["utc"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODate);
+        if (k == 0) {
+            // the reference: a hazy or lit sky (or thin cloud) reads bright everywhere; then this is no night to judge the glare map on
+            QJsonObject sm; { QFile mf(originDataDir() + "/sky_map.json"); if (mf.open(QIODevice::ReadOnly)) sm = QJsonDocument::fromJson(mf.readAll()).object(); }
+            const double base = sm["dark_rate"].toObject()[QString("iso%1").arg(iso)].toDouble();
+            refExcess = base > 0 ? rate / base - 1 : std::nan(""); r["excess"] = refExcess;
+            if (std::isnan(refExcess) || refExcess > gm.median + 0.4 || int(fs["stars"].toDouble()) < 30) {
+                hazy = true; r["note"] = std::isnan(refExcess) ? "no dark baseline: nothing recorded" : "the zenith itself reads bright or starless: hazy or lit sky, nothing recorded";
+                out.append(r); break;
+            }
+            out.append(r); continue;
+        }
+        const QJsonObject sn = call("sky_note", {{"az", q.az}, {"alt", q.alt}, {"sky_rate", rate}, {"exposure", expo}, {"iso", iso}}, 15000);
+        r["recorded"] = sn["recorded"]; if (sn.contains("excess")) { r["excess"] = std::round(sn["excess"].toDouble() * 100) / 100; r["bright"] = sn["excess"].toDouble() >= gm.threshold; }
+        if (sn["recorded"].toBool()) ++recorded;
+        out.append(r); note({{"dark_check", "sampled"}, {"at", r}});
+    }
+    const QString night = Planner::currentNightDate("Europe/London").toString(Qt::ISODate);
+    QJsonObject res{{"ok", true}, {"kind", "dark_check"}, {"night", night}, {"iso", iso}, {"recorded", recorded}, {"hazy", hazy}, {"reference_excess", std::isnan(refExcess) ? QJsonValue() : QJsonValue(refExcess)},
+                    {"typical_excess", gm.median}, {"bright_threshold", gm.threshold}, {"samples", out}, {"skipped", skipped}};
+    QFile f(originDataDir() + "/sky_survey_" + QString(night).remove('-') + ".json"); if (f.open(QIODevice::WriteOnly | QIODevice::Truncate)) f.write(QJsonDocument(res).toJson());
+    return res;
+}
+
 // ---------------------------------------------------------------------------------------------------------------------------------------
 // autorun: the dusk launcher, meant for cron every 5 minutes. Each tick does the next missing step and returns; once 'run' is started for a night
 // it is left alone (it logs, reconnects and e-mails itself), and is relaunched only if its process died before parking, at most 3 times.
@@ -2557,7 +3064,7 @@ QString stateDir() { return qEnvironmentVariable("ORIGIN_HOSTALIGN_DIR", QDir::h
 struct Rung { int rate; double speed, above; };
 const Rung kLadder[] = {{9, 4.0, 8}, {8, 2.0, 3}, {7, 0.97, 0.8}, {6, 0.27, 0}};
 const double kTolerance = 0.05;      // deg, for the reserve rate ladder
-const double kArrived = 0.5;         // deg: a GotoAltAzm this close has arrived; the plate solve, not the encoders, says exactly where
+const double kArrived = 0.5;         // deg: an alt/az goto this close has arrived; the plate solve, not the encoders, says exactly where
 
 bool encoders(Ctx& c, double* e0, double* e1, QJsonObject* mountOut = nullptr)
 {
@@ -2585,7 +3092,7 @@ void halt() { call("slew_rates", {{"alt", 0}, {"azm", 0}}, 8000); sleepMs(300); 
 // Both axes at once by timed rate moves, checked against the encoders, up to 10 rounds. Azimuth is planned in the cable count, never across the far side.
 QString ensureFirmwareReady(const Astro::Site& site);
 
-// The coarse part of a move by the firmware's own GotoAltAzm, in its (fake-initialised) frame = encoders + two constants read from the mount now. Legs of at
+// The coarse part of a move by an alt/az goto (sent as GotoRaDec since 2026-11-30, GotoAltAzm before), in its (fake-initialised) frame = encoders + two constants read from the mount now. Legs of at
 // most 120 deg of azimuth in the direction the cables need, so the firmware's shortest way is the way wanted; the encoders are polled through each leg so the
 // cable count follows the move. Tracking is switched off at the end of each leg. Returns an error; the caller then finishes (or does the whole move) by rates.
 QString firmwareGoto(Ctx& c, double target0, double enc1)
@@ -2606,7 +3113,7 @@ QString firmwareGoto(Ctx& c, double target0, double enc1)
         const double stepDeg = std::clamp(d, -120.0, 120.0);
         const double alt = enc1 + altOff, az = std::fmod(std::fmod(now0 + stepDeg + azOff, 360.0) + 360.0, 360.0);
         const QJsonObject r = call("goto_altaz", {{"alt_deg", alt}, {"az_deg", az}, {"wait", false}}, 15000);
-        if (!r["ok"].toBool()) return "GotoAltAzm: " + r["error"].toString();
+        if (!r["ok"].toBool()) return "goto_altaz: " + r["error"].toString();
         QElapsedTimer t; t.start(); bool started = false;
         while (t.elapsed() < 150000) {
             sleepMs(400);
@@ -2636,20 +3143,20 @@ QString moveTo(Ctx& c, double enc0, double enc1)
         const Astro::AltAz sun = Astro::altAz(Astro::sunPosition(t), c.site, t);
         if (HostAlign::separationDeg(to.alt, to.az, sun.alt, sun.az) < 30) return QString("refusing to aim within 30 deg of the Sun (alt %1 az %2)").arg(to.alt, 0, 'f', 0).arg(to.az, 0, 'f', 0);
     }
-    // Moves are the firmware's GotoAltAzm (within 0.001 deg on the encoders, 12 Nov 2026), checked against the encoders and repeated once if more than kArrived out. The timed
-    // rate ladder below is kept in reserve: it runs only if GotoAltAzm fails or misses twice, or with ORIGIN_HOSTALIGN_RATE_MOVES=1.
+    // Moves are alt/az gotos (GotoAltAzm until 2026-11-30, GotoRaDec of the same position since) (within 0.001 deg on the encoders, 12 Nov 2026), checked against the encoders and repeated once if more than kArrived out. The timed
+    // rate ladder below is kept in reserve: it runs only if the goto fails or misses twice, or with ORIGIN_HOSTALIGN_RATE_MOVES=1.
     if (qEnvironmentVariable("ORIGIN_HOSTALIGN_RATE_MOVES") != "1") {
         QString g;
         for (int tryNo = 0; tryNo < 2; ++tryNo) {
             g = firmwareGoto(c, target0, enc1);
             if (!g.isEmpty()) break;
-            if (!encoders(c, &now0, &now1)) { g = "no encoder reading after GotoAltAzm"; break; }
+            if (!encoders(c, &now0, &now1)) { g = "no encoder reading after an alt/az goto"; break; }
             // the exact position is the plate solve's (each calibration point, and --centre for gotos): the encoders need only show that the goto arrived
             const double m0 = std::fabs(target0 - c.wrap.turned()), m1 = std::fabs(enc1 - now1);
             if (m0 < kArrived && m1 < kArrived) return QString();
-            g = QString("GotoAltAzm ended %1 / %2 deg from the target").arg(target0 - c.wrap.turned(), 0, 'f', 3).arg(enc1 - now1, 0, 'f', 3);
+            g = QString("the alt/az goto ended %1 / %2 deg from the target").arg(target0 - c.wrap.turned(), 0, 'f', 3).arg(enc1 - now1, 0, 'f', 3);
         }
-        note({{"hostalign", "GotoAltAzm move did not arrive; finishing by rates (reserve)"}, {"why", g}});
+        note({{"hostalign", "alt/az goto did not arrive; finishing by rates (reserve)"}, {"why", g}});
     }
     for (int attempt = 0; attempt < 10; ++attempt) {
         if (!encoders(c, &now0, &now1)) return "lost the encoder reading during a move";
@@ -2708,7 +3215,7 @@ QString ensureFirmwareReady(const Astro::Site& site)
 {
     const QJsonObject tc = call("status", {{"fresh", true}}, 10000)["last"].toObject()["TaskController/GetStatus"].toObject();
     if (tc["IsReady"].toBool()) return QString();
-    note({{"hostalign", "fake initialisation, so that the firmware takes GotoAltAzm moves and tracks"}});
+    note({{"hostalign", "fake initialisation, so that the firmware takes alt/az gotos and tracks"}});
     const QJsonObject r = call("initialize", {{"fake", true}, {"lat_deg", site.latDeg}, {"lon_deg", site.lonDeg}, {"wait", true}, {"timeout", 180}}, 240000);
     if (!r["ok"].toBool() && r["outcome"].toString() != "succeeded") return "fake initialisation failed: " + (r["summary"].toString().isEmpty() ? r["error"].toString() : r["summary"].toString());
     // the initialisation leaves the mount tracking (18.6"/s in azimuth, 12 Nov 2026): off at once, so nothing moves that the host did not ask for
@@ -2918,7 +3425,7 @@ QJsonObject cmdHostAlign(const Parsed& p, const Cmd& c)
         return out;
     }
 
-    // calibrate, goto and focus need no firmware alignment: positions come from plate solves. Moves are GotoAltAzm, which fake-initialises the firmware on
+    // calibrate, goto and focus need no firmware alignment: positions come from plate solves. Moves are alt/az gotos, which fake-initialises the firmware on
     // first use (firmwareGoto); a track needs it too, because TargetTrack paths are in its frame
     if (action == "track") { if (const QString bad = HA::ensureFirmwareReady(x.site); !bad.isEmpty()) return failure(bad); }
     if (!HA::encoders(x, &e0, &e1, &mount)) return failure("no encoder reading");
@@ -3308,7 +3815,7 @@ QJsonObject cmdAutorun(const Parsed& p, const Cmd& c)
     if (runActive()) return idle("a run or track session is in progress (run_state.json)");
     // launch the supervisor, detached, logging to its own file
     QProcess run; run.setProgram(QCoreApplication::applicationFilePath());
-    run.setArguments({"run", "--unattended", "--iso", str(p, "iso", "800"), "--max-exposure", str(p, "max-exposure", "20"), "--not-before", str(p, "start-after", "dusk"), "--port", QString::number(g_port)});
+    run.setArguments({"run", "--unattended", "--iso", str(p, "iso", "800"), "--max-exposure", str(p, "max-exposure", "20"), "--not-before", str(p, "start-after", "dusk"), "--sky-ref", str(p, "sky-ref", "0"), "--port", QString::number(g_port)});
     if (!p.v.contains("no-mail")) run.setArguments(run.arguments() << "--mail");
     if (p.v.contains("stop-for-rain")) run.setArguments(run.arguments() << "--stop-for-rain");
     run.setStandardOutputFile(originDataDir() + "/autorun_" + QString(night).remove('-') + ".log", QIODevice::Append);
@@ -3464,6 +3971,7 @@ int main(int argc, char* argv[])
     else if (cmd->name == "goto-altaz") out = cmdGotoAltAz(p, *cmd);
     else if (cmd->name == "body") out = cmdBody(p, *cmd);
     else if (cmd->name == "goto-body") out = cmdGotoBody(p, *cmd);
+    else if (cmd->name == "planets") out = cmdPlanets(p, *cmd);
     else if (cmd->name == "track") out = cmdTrack(p, *cmd);
     else if (cmd->name == "mosaic") out = cmdMosaic(p, *cmd);
     else if (cmd->name == "extras") out = cmdExtras(p, *cmd);

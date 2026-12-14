@@ -1,5 +1,8 @@
 #include "SkyMonitor.hpp"
+#include "GlareMap.hpp"
+#include <cmath>
 
+#include <QRegularExpression>
 #include <QTimeZone>
 #include "FocusAnalyzer.hpp"
 #include "DataDir.hpp"
@@ -83,6 +86,12 @@ QJsonObject SkyMonitor::settings() const
 }
 
 QString SkyMonitor::stackDirectory() const { return baseDir() + "/stacks/" + safeName(m_target); }
+// a mosaic tile's target is "<mosaic name> i,j" (HeadlessMain cmdMosaic): all tiles of a mosaic share the mosaic's folder
+QString SkyMonitor::framesDirectory() const
+{
+    QString t = m_target; t.remove(QRegularExpression(" \\d+,\\d+$"));
+    const QString d = baseDir() + "/frames/" + safeName(t); QDir().mkpath(d); return d;
+}
 
 QJsonObject SkyMonitor::setTarget(const QString& name, double raHours, double decDeg, bool reset)
 {
@@ -182,20 +191,34 @@ void SkyMonitor::noteGlare(double az, double alt, double excess, const QDateTime
     bool have = false; for (const auto& v : dates) if (v.toString() == day) have = true;
     if (!have) { dates.append(day); while (dates.size() > 30) dates.removeFirst(); }
     b["ex_dates"] = dates;
+    // per night as well (Glare::map: a bin is glare only when it read bright on two nights); the oldest nights go after 30, their readings stay in ex_sum/ex_n
+    QJsonObject nights = b["ex_nights"].toObject(); QJsonArray a = nights[day].toArray();
+    nights[day] = QJsonArray{a.at(0).toDouble() + excess, a.at(1).toInt() + 1};
+    while (nights.size() > 30) nights.remove(nights.begin().key());              // keys are ISO dates: the first is the oldest
+    b["ex_nights"] = nights;
     m_skyMap[key] = b;
     if (++m_mapDirty >= 20) { saveSkyMap(); m_mapDirty = 0; }
 }
 
+double SkyMonitor::noteSkyRate(double az, double alt, double rate, double exposureS, int iso, const QDateTime& utc)
+{
+    const QString isoKey = QString("iso%1").arg(iso);
+    if (exposureS < 8.0 || !(rate > 0) || !m_darkRate.contains(isoKey) || !(m_darkRate[isoKey] > 0)) return std::nan("");
+    const double excess = rate / m_darkRate[isoKey] - 1.0;
+    noteGlare(az, alt, excess, utc); saveSkyMap(); m_mapDirty = 0;
+    return excess;
+}
+
 QJsonObject SkyMonitor::obstructionMap() const
 {
-    // glare: bins (at least 5 clear dark frames) whose mean sky excess is far above the typical bin: at least 1.6x the median and 0.4 above it (needs 4 such bins to have a median)
-    QJsonArray glare;
+    // glare: bins whose clear, moonless sky is far above the typical bin on two nights or more (Glare::map); candidates (bright on one night) listed apart
+    QJsonArray glare, glareCandidates;
     {
-        QList<double> means; QList<QPair<QString, QPair<double, int>>> all;
-        for (auto it = m_skyMap.begin(); it != m_skyMap.end(); ++it) { const QJsonObject b = it.value().toObject(); const int n = b["ex_n"].toInt(); if (n >= 5) { const double m = b["ex_sum"].toDouble() / n; means << m; all.append({it.key(), {m, n}}); } }
-        if (means.size() >= 4) {
-            std::sort(means.begin(), means.end()); const double med = means[means.size() / 2];
-            for (const auto& e : all) if (e.second.first >= std::max(1.6 * med, med + 0.4)) glare.append(QJsonObject{{"bin", e.first}, {"mean_excess", std::round(e.second.first * 100) / 100}, {"frames", e.second.second}, {"median_excess", std::round(med * 100) / 100}});
+        const Glare::Map gm = Glare::map(m_skyMap);
+        for (const Glare::Bin& g : gm.bins) {
+            const QJsonObject e{{"bin", g.key}, {"mean_excess", std::round(g.mean * 100) / 100}, {"frames", g.frames}, {"bright_nights", g.brightNights}, {"normal_nights", g.normalNights},
+                                {"median_excess", std::round(gm.median * 100) / 100}};
+            if (g.glare) glare.append(e); else if (g.brightNights > 0) glareCandidates.append(e);
         }
     }
     // A bin is an obstruction when frames attributed to an obstruction were seen on at least two different nights and no good frame was ever seen there.
@@ -212,7 +235,7 @@ QJsonObject SkyMonitor::obstructionMap() const
             else { suspect.append(e); profile.append(QJsonObject{{"az", az}, {"obstructed_up_to_alt", alt + 5}, {"horizon_file_alt", std::round(horizonAlt(az + 5))}}); }
         } else if (bad > 0 || b["cloud"].toInt() > 0) mixed.append(e);
     }
-    return QJsonObject{{"ok", true}, {"likely_obstructed", suspect}, {"obstruction_profile", profile}, {"sometimes_bad", mixed}, {"implausible", implausible}, {"glare_bins", glare}, {"bins_total", m_skyMap.size()}};
+    return QJsonObject{{"ok", true}, {"likely_obstructed", suspect}, {"obstruction_profile", profile}, {"sometimes_bad", mixed}, {"implausible", implausible}, {"glare_bins", glare}, {"glare_candidates", glareCandidates}, {"bins_total", m_skyMap.size()}};
 }
 
 // A picture of the frame for the eye (checking for trees, roofs and cloud): half-resolution colour binned again 2x2, black level removed, R and B scaled to the green
@@ -430,8 +453,10 @@ QJsonObject SkyMonitor::process(const QByteArray& fits, double exposureS, int is
             // a reference must be a sharp, round-star frame: a trailed or defocused one would make every later good frame fail to register
             o["registration"] = QJsonObject{{"reference_frame", false}, {"stacked", false}, {"frames_in_stack", 0}};
             verdict = "unknown"; reasons << QString("not a good reference frame (%1 round stars, HFR %2 px)").arg(focus.stars).arg(focus.hfrPx, 0, 'f', 1);
-        } else if (excess > 2.0 && (moonAlt < 0 || focus.stars < 60)) {
-            // the baseline is learned with the Moon down: moonlight alone put a clear sky 330% above it (2026-10-21, Moon 79%, 111 round stars), so with the Moon up only a star-poor frame is cloud
+        } else if (excess > 2.0 && focus.stars < 60) {
+            // the baseline is one dark value for the whole sky, learned with the Moon down: moonlight alone put a clear sky 330% above it (2026-10-21, Moon 79%, 111 round stars), and so does
+            // the town's glow low in the south or a bright star beside the field (2026-12-12, Moon down: the Horsehead beside Alnitak 16-18x over it with 60-100 sharp stars, M41, M46, M47,
+            // M50 with 150, IC 443 with 150, all refused as "cloudy" while the sky was clear). Only a star-poor frame is cloud, Moon up or not.
             o["registration"] = QJsonObject{{"reference_frame", false}, {"stacked", false}, {"frames_in_stack", 0}};
             verdict = "cloudy"; reasons << QString("sky %1% above the dark baseline: not used as the stack reference").arg(int(excess * 100));
         } else {
@@ -446,12 +471,40 @@ QJsonObject SkyMonitor::process(const QByteArray& fits, double exposureS, int is
         }
     }
 
+    // A light switched on near the telescope (a neighbour's security light, PIR-triggered for a minute; car headlights): the sky jumps well above the last few
+    // frames' level, with its own colour and gradient, and stacked it leaves bands (M92 18:04, 2026-11-23: six frames 9-21% up overall, 35% in green). Judged
+    // against the median of the last 15 frames of this target at this ISO, so the slow drift of the Moon, twilight or the town's glow is followed, and a light
+    // that stays on becomes the new level within a few frames. Every frame joins the window, rejected or not.
+    {
+        const QString key = m_target + "|" + QString::number(iso);
+        if (key != m_recentSkyKey) { m_recentSky.clear(); m_recentSkyKey = key; }
+        if (m_recentSky.size() >= 5 && bgRate > 0 && (verdict == "clear" || verdict == "hazy")) {
+            QList<double> v = m_recentSky; std::sort(v.begin(), v.end()); const double med = v[v.size() / 2];
+            QList<double> dev; for (double x : v) dev << std::abs(x - med); std::sort(dev.begin(), dev.end());
+            const double sigma = 1.4826 * dev[dev.size() / 2];
+            // 8% and 3 sigma of the recent frames' own scatter: a bright sky (M92 2026-11-23, sky ~480) varies by under 5% and the burst was 17-21%, but a dark one (~36) by
+            // +-20% from frame to frame, and the 8% alone threw out 27-34% of good dark frames (M1 11-12 Nov replayed: 158 of 588; with 3 sigma 15, and the burst still caught)
+            if (med > 0 && bgRate > std::max(1.08 * med, med + 3 * sigma)) {
+                verdict = "light_on"; o["cause"] = "light";
+                reasons << QString("sky %1% above the last %2 frames (%3 against %4 ADU/s): a light switched on?").arg(int(std::lround((bgRate / med - 1) * 100))).arg(m_recentSky.size())
+                               .arg(bgRate, 0, 'f', 0).arg(med, 0, 'f', 0);
+            }
+        }
+        if (bgRate > 0) { m_recentSky.append(bgRate); while (m_recentSky.size() > 15) m_recentSky.removeFirst(); }
+    }
+
+    // Moon glow is decided here, before the stacking below, and for hazy frames too. Until 2026-11-24 it was set after the frame had been stacked, and only on clear frames, so
+    // every moonlit frame went in: 844 of the 1897 in the M1 stack, with the sky up to 30x the dark rate.
+    const bool moonGlow = moonAlt > 0 && moonIll > 0.05 && (excess > 0.3 || gradient > 8);
+    if ((verdict == "clear" || verdict == "hazy") && moonGlow) verdict = "moon_glow";
+
     // Stack the frame only if it is a usable one: clouds, patchy obstruction and wrong pointing would dilute the stack
     const bool stackable = haveStack && pointingOk && !filterUncertain && (verdict == "clear" || verdict == "hazy");
     if (stackable && m_autoStack) {
         const LiveStacker::Report added = m_stack.add(F, exposureS, m_minTransparency, iso, filter, captured);
         rep.accepted = added.accepted; rep.frames = added.frames;
         QJsonObject reg = o["registration"].toObject(); reg["stacked"] = added.accepted; reg["frames_in_stack"] = added.frames;
+        if (added.trails) { reg["trails_masked"] = added.trails; reg["trail_pixels"] = added.trailPixels; }
         if (!added.reason.isEmpty()) reg["refused_because"] = added.reason;
         o["registration"] = reg;
     } else if (haveStack) {
@@ -467,9 +520,8 @@ QJsonObject SkyMonitor::process(const QByteArray& fits, double exposureS, int is
     if (!refNote.isEmpty()) notes << refNote;
     if (!filterNote.isEmpty()) notes << filterNote;
     if (sunAlt > -12) notes << (sunAlt > -6 ? "bright twilight" : "twilight");
-    if (moonAlt > 0 && moonIll > 0.05 && (excess > 0.3 || gradient > 8)) notes << QString("moon glow (moon alt %1, illumination %2, separation %3 deg)").arg(moonAlt, 0, 'f', 0).arg(moonIll, 0, 'f', 2).arg(moonSep, 0, 'f', 0);
+    if (moonGlow) notes << QString("moon glow (moon alt %1, illumination %2, separation %3 deg)").arg(moonAlt, 0, 'f', 0).arg(moonIll, 0, 'f', 2).arg(moonSep, 0, 'f', 0);
     else if (excess > 0.5 && dark) notes << "sky brighter than the dark baseline without the moon or sun up (light pollution, thin cloud lit from below, or dew)";
-    if (verdict == "clear" && !notes.isEmpty() && (moonAlt > 0 && moonIll > 0.05 && (excess > 0.3 || gradient > 8))) verdict = "moon_glow";
     if (verdict == "clear" && sunAlt > -12) verdict = "twilight";
     if (aa.alt < 20) notes << QString("low altitude (%1 deg): extinction, murk and obstructions likely").arg(aa.alt, 0, 'f', 0);
     o["notes"] = QJsonArray::fromStringList(notes);
