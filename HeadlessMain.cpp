@@ -1674,7 +1674,11 @@ QJsonObject cmdRun(const Parsed& p, const Cmd& c)
     const QJsonObject S = Planner::schedule(o);
     if (!S["ok"].toBool()) return S;
     if (p.v.contains("dry-run")) { QJsonObject d{{"ok", true}, {"dry_run", true}, {"plan", S["plan"]}, {"weather", S["weather"]}}; if (!g_wx.isEmpty()) d["forecast"] = g_wx; return d; }
-    if (S["plan"].toArray().isEmpty()) return failure("nothing observable tonight (see schedule); stay parked");
+    if (S["plan"].toArray().isEmpty()) {                                            // no dark blocks left, but the dawn planets may still be ahead: run for those alone
+        const QJsonObject dw = S["twilight_planets"].toObject()["dawn"].toObject(); const QString tp = str(p, "twilight-planets", "on");
+        const bool dawnOnly = (tp == "on" || tp == "dawn") && !dw["planets"].toArray().isEmpty() && parseZ(dw["end"].toString()) > QDateTime::currentDateTimeUtc();
+        if (!dawnOnly) return failure("nothing observable tonight (see schedule); stay parked");
+    }
     const QJsonObject pg = call("ping", {}, 5000);
     if (!pg["ok"].toBool()) return pg;
     if (const QString who = telescopeIdentityProblem(); !who.isEmpty()) return failure(who);
@@ -3673,7 +3677,7 @@ QJsonObject cmdAutorun(const Parsed& p, const Cmd& c)
     if (QFile::exists(off)) return {{"ok", true}, {"acted", false}, {"note", "disabled: " + off + " exists"}};
     Planner::Options o = plannerOptions(p, c); o.date = Planner::currentNightDate(o.timeZone);
     o.minQuality = p.v.contains("min-quality") ? o.minQuality : 0.2;
-    const QJsonObject S = Planner::schedule(o);
+    QJsonObject S = Planner::schedule(o);
     if (!S["ok"].toBool()) return S;
     const QString night = S["night"].toString();
     const QDateTime now = QDateTime::currentDateTimeUtc(), darkStart = parseZ(S["dark_start"].toString()), darkEnd = parseZ(S["dark_end"].toString());
@@ -3684,7 +3688,28 @@ QJsonObject cmdAutorun(const Parsed& p, const Cmd& c)
         const QString early = spec == "dusk" ? (sunNow > probeAlt ? QString("the Sun is at %1 deg (autorun starts below %2)").arg(sunNow, 0, 'f', 1).arg(probeAlt, 0, 'f', 0) : QString()) : tooEarlyToSlew(spec, o.site);
         if (!p.v.contains("ignore-time") && !early.isEmpty()) return idle("too early for tonight: " + early);
     }
-    if (!p.v.contains("ignore-time") && now >= darkEnd.addSecs(-int(num(p, c, "stop-before-dawn")) * 60)) return idle("too late to start tonight");
+    // the dawn planet window counts as observing time: past the last dark block there can still be planets to shoot (23 Dec 2026: the sky cleared at 06:00 over the
+    // Jupiter window 06:43-07:26 while autorun said "too late to start tonight")
+    const QJsonObject dawnTp = S["twilight_planets"].toObject()["dawn"].toObject();
+    const bool dawnPlanetsAhead = !dawnTp["planets"].toArray().isEmpty() && parseZ(dawnTp["end"].toString()) > now.addSecs(15 * 60);
+    if (!p.v.contains("ignore-time") && now >= darkEnd.addSecs(-int(num(p, c, "stop-before-dawn")) * 60) && !dawnPlanetsAhead) return idle("too late to start tonight");
+
+    // the forecast alone never writes the night off while the satellite shows the sky clear overhead: plan again with the forecast ignored and let the run's sky monitor
+    // decide (22-23 Dec 2026: every model said 97-100% cloud to dawn, the satellite showed it clear from 06:00, and autorun sat on "nothing observable tonight")
+    bool forecastOverridden = false;
+    if (S["plan"].toArray().isEmpty() && !p.v.contains("min-quality")) {
+        const QJsonObject sat = Weather::satelliteCloud(o.site.latDeg, o.site.lonDeg, originDataDir());
+        const QDateTime seen = QDateTime::fromString(sat["image_time"].toString(), Qt::ISODate);
+        if (sat["ok"].toBool() && sat["cover_5km"].toDouble() < 0.3 && seen.isValid() && seen.secsTo(now) < 90 * 60) {
+            Planner::Options o2 = o; o2.minQuality = 0;
+            const QJsonObject S2 = Planner::schedule(o2);
+            if (S2["ok"].toBool() && !S2["plan"].toArray().isEmpty()) {
+                S = S2; o = o2; forecastOverridden = true;
+                note({{"autorun", "forecast says nothing observable but the satellite shows it clear overhead; planning with the forecast ignored"},
+                      {"satellite_cover_5km", sat["cover_5km"]}, {"image_time", sat["image_time"]}, {"blocks", S2["plan"].toArray().size()}});
+            }
+        }
+    }
 
     const QString statePath = originDataDir() + "/autorun_state.json";
     QJsonObject all; { QFile f(statePath); if (f.open(QIODevice::ReadOnly)) all = QJsonDocument::fromJson(f.readAll()).object(); }
@@ -3711,8 +3736,8 @@ QJsonObject cmdAutorun(const Parsed& p, const Cmd& c)
         if (st["launches"].toInt() >= 6) return idle("the run was launched 6 times tonight; giving up");
         note({{"autorun", afterRain ? "the rain forecast has cleared; relaunching" : failed ? "run ended in failure; relaunching" : "run process died before parking; relaunching"}});
     }
-    if (S["plan"].toArray().isEmpty()) return idle("nothing observable tonight");
-    if (p.v.contains("dry-run")) return {{"ok", true}, {"acted", false}, {"dry_run", true}, {"night", night}, {"would", "start the daemon if needed, connect, initialize if needed, launch run --unattended --mail"}, {"blocks", S["plan"].toArray().size()}};
+    if (S["plan"].toArray().isEmpty() && !dawnPlanetsAhead) return idle("nothing observable tonight");
+    if (p.v.contains("dry-run")) return {{"ok", true}, {"acted", false}, {"dry_run", true}, {"night", night}, {"forecast_overridden", forecastOverridden}, {"dawn_planets_ahead", dawnPlanetsAhead}, {"would", "start the daemon if needed, connect, initialize if needed, launch run --unattended --mail"}, {"blocks", S["plan"].toArray().size()}};
     g_run = RunState(); g_run.o = o;
     if (rainSoon()) return idle("rain forecast within the hour");
 
@@ -3818,6 +3843,7 @@ QJsonObject cmdAutorun(const Parsed& p, const Cmd& c)
     run.setArguments({"run", "--unattended", "--iso", str(p, "iso", "800"), "--max-exposure", str(p, "max-exposure", "20"), "--not-before", str(p, "start-after", "dusk"), "--sky-ref", str(p, "sky-ref", "0"), "--port", QString::number(g_port)});
     if (!p.v.contains("no-mail")) run.setArguments(run.arguments() << "--mail");
     if (p.v.contains("stop-for-rain")) run.setArguments(run.arguments() << "--stop-for-rain");
+    if (forecastOverridden) run.setArguments(run.arguments() << "--min-quality" << "0");     // the run plans for itself: it must ignore the forecast too
     run.setStandardOutputFile(originDataDir() + "/autorun_" + QString(night).remove('-') + ".log", QIODevice::Append);
     run.setStandardErrorFile(originDataDir() + "/autorun_" + QString(night).remove('-') + ".log", QIODevice::Append);
     qint64 pid = 0;
