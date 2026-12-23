@@ -433,6 +433,37 @@ QJsonObject northSeaStratocumulus(double lat, double lon, const QString& cacheDi
             {"wind_kt", kt}, {"sc_stations", sc}, {"base_ft", bases.empty() ? QJsonValue() : QJsonValue(base)}, {"why", why.join("; ")}};
 }
 
+QJsonObject metarWind(double lat, double lon, const QString& cacheDir)
+{
+    metarNowcast(lat, lon, cacheDir, 10, nullptr);                              // refreshes the cached reports
+    QFile cf(QString("%1/metar_%2_%3.json").arg(cacheDir).arg(lat, 0, 'f', 2).arg(lon, 0, 'f', 2));
+    if (!cf.open(QIODevice::ReadOnly)) return {{"ok", false}, {"error", "no METAR reports"}};
+    const QJsonArray reports = QJsonDocument::fromJson(cf.readAll()).object()["reports"].toArray();
+    QMap<QString, QJsonObject> latest;
+    for (const QJsonValue& v : reports) {
+        const QJsonObject r = v.toObject(); const QString id = r["icaoId"].toString();
+        if (!latest.contains(id) || latest[id]["obsTime"].toDouble() < r["obsTime"].toDouble()) latest[id] = r;
+    }
+    const double kmLat = 111.2, kmLon = 111.2 * std::cos(lat * 3.14159265358979 / 180);
+    std::vector<double> spd; double gust = -1; QString gustAt; QStringList ids;
+    for (const QJsonObject& r : latest) {
+        const double d = std::hypot((r["lat"].toDouble() - lat) * kmLat, (r["lon"].toDouble() - lon) * kmLon);
+        if (d > 60 || QDateTime::fromSecsSinceEpoch(qint64(r["obsTime"].toDouble()), QTimeZone::UTC).secsTo(QDateTime::currentDateTimeUtc()) > 5400) continue;
+        if (!r["wspd"].isDouble()) continue;
+        ids << r["icaoId"].toString(); spd.push_back(r["wspd"].toDouble());
+        if (r["wgst"].isDouble() && r["wgst"].toDouble() > gust) { gust = r["wgst"].toDouble(); gustAt = r["icaoId"].toString(); }
+    }
+    if (spd.size() < 3) return {{"ok", false}, {"error", QString("only %1 airports within 60 km reported wind in the last 90 min").arg(spd.size())}};
+    std::sort(spd.begin(), spd.end());
+    const double kt = spd[spd.size() / 2], ktToMs = 0.5144;
+    const double est = std::max(gust * ktToMs, kt * ktToMs * kGustFactor);
+    QString why = QString("median wind %1 kt (%2 m/s) at %3 airports").arg(kt, 0, 'f', 0).arg(kt * ktToMs, 0, 'f', 1).arg(ids.size());
+    if (gust > 0) why += QString(", gusting %1 kt at %2").arg(gust, 0, 'f', 0).arg(gustAt);
+    why += QString("; estimated gust %1 m/s").arg(est, 0, 'f', 1);
+    return {{"ok", true}, {"stations", QJsonArray::fromStringList(ids)}, {"wind_kt", kt}, {"gust_kt", gust > 0 ? QJsonValue(gust) : QJsonValue()}, {"gust_ms", std::round(est * 10) / 10},
+            {"over_limit", est > kGustLimitMs}, {"why", why}};
+}
+
 QJsonObject metarNowcast(double lat, double lon, const QString& cacheDir, int maxAgeMin, QVector<Hour>* hours)
 {
     // reports from the last 3 hours of stations in a box around the site (aviationweather.gov, free, no key); cached so repeated calls are cheap

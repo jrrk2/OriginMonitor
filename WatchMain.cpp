@@ -362,13 +362,14 @@ public:
                 }
                 return t + "</table>";
             };
-            h += "<h2>Nights ahead</h2><p>" + m_fcNext->text() + "</p>" + table(m_fcNights, {0, 1, 2, 3, 4, 5});
-            h += "<p class=dim>An outlook of when the sky might be usable again, not a prediction: dark = Sun below -12 deg, quality = mean over the dark hours, clear run = longest stretch at 0.5 or more. "
+            h += "<h2>Nights ahead</h2><p>" + m_fcNext->text() + "</p>" + table(m_fcNights, {0, 1, 2, 3, 4, 5, 6});
+            h += "<p class=dim>An outlook of when the sky might be usable again, not a prediction: dark = Sun below -12 deg, quality = mean over the dark hours, clear run = longest stretch at 0.5 or more, max gust = strongest forecast gust in the dark hours (red over the limit). "
                  "The colours fade with distance; fewer models reach that far and beyond about 5 days they have little skill.</p>";
             h += QString("<h2>Next 48 hours</h2><p><a href='/forecast%1'>%2</a></p>").arg(day ? "" : "?daylight=1", day ? "Hide daylight hours" : "Show daylight hours");
-            h += table(m_fcTable, {0, 1, 2, 3, 4, 5, 6, 7});
-            h += "<details><summary>Quality by model</summary>" + table(m_fcTable, {0, 8, 9, 10, 11, 12, 13, 14}) + "</details>";
-            h += "<p class=dim>Quality 0..1 = how much of the hour is usable. Green 0.5 or more, amber 0.3-0.5, red below. A red rain cell is rain (chance 40% or more, or 0.1 mm); those hours show even in daylight.</p>";
+            h += table(m_fcTable, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+            h += "<details><summary>Quality by model</summary>" + table(m_fcTable, {0, 10, 11, 12, 13, 14, 15, 16}) + "</details>";
+            h += "<p class=dim>Quality 0..1 = how much of the hour is usable. Green 0.5 or more, amber 0.3-0.5, red below. A red rain cell is rain (chance 40% or more, or 0.1 mm); those hours show even in daylight. "
+                 "Wind and gust are the 10 m forecast; a red gust cell is over " + QString::number(Weather::kGustLimitMs, 'f', 0) + " m/s, too windy to put the rig out (the houses funnel the wind and a fall would be a write-off).</p>";
             return html(h, 300);
         }
         if (path == "/img/allsky.jpg") return png(m_fcSky->pixmap().toImage(), true);
@@ -391,14 +392,14 @@ private:
         m_fcNow = new QLabel("nowcast..."); m_fcNow->setWordWrap(true); m_fcNow->setTextFormat(Qt::RichText); m_fcNow->setAlignment(Qt::AlignTop | Qt::AlignLeft);
         nowBox->addWidget(m_fcSky); nowBox->addWidget(m_fcNow, 1); v->addLayout(nowBox);
         m_fcNext = new QLabel; m_fcNext->setWordWrap(true); m_fcNext->setTextFormat(Qt::RichText); v->addWidget(m_fcNext);
-        m_fcNights = new QTableWidget(0, 6); m_fcNights->setEditTriggers(QAbstractItemView::NoEditTriggers); m_fcNights->setSelectionMode(QAbstractItemView::NoSelection);
-        m_fcNights->setHorizontalHeaderLabels({"Night", "Dark (local)", "Quality", "Clear run", "Range", "Models"});
+        m_fcNights = new QTableWidget(0, 7); m_fcNights->setEditTriggers(QAbstractItemView::NoEditTriggers); m_fcNights->setSelectionMode(QAbstractItemView::NoSelection);
+        m_fcNights->setHorizontalHeaderLabels({"Night", "Dark (local)", "Quality", "Clear run", "Range", "Models", "Max gust m/s"});
         m_fcNights->verticalHeader()->hide(); m_fcNights->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
         v->addWidget(m_fcNights, 1);
         m_fcDay = new QCheckBox("Show daylight hours"); v->addWidget(m_fcDay);
         connect(m_fcDay, &QCheckBox::toggled, this, [this] { applyDaylight(); });
-        m_fcTable = new QTableWidget(0, 15); m_fcTable->setEditTriggers(QAbstractItemView::NoEditTriggers); m_fcTable->setSelectionMode(QAbstractItemView::NoSelection);
-        m_fcTable->setHorizontalHeaderLabels({"Local", "Quality", "Range", "Cloud %", "Low", "Mid", "High", "Rain %", "Met Office", "ECMWF", "AIFS", "ICON", "GFS", "M-France", "KNMI"});
+        m_fcTable = new QTableWidget(0, 17); m_fcTable->setEditTriggers(QAbstractItemView::NoEditTriggers); m_fcTable->setSelectionMode(QAbstractItemView::NoSelection);
+        m_fcTable->setHorizontalHeaderLabels({"Local", "Quality", "Range", "Cloud %", "Low", "Mid", "High", "Rain %", "Wind m/s", "Gust m/s", "Met Office", "ECMWF", "AIFS", "ICON", "GFS", "M-France", "KNMI"});
         m_fcTable->verticalHeader()->hide(); m_fcTable->horizontalHeader()->setSectionResizeMode(QHeaderView::Stretch);
         m_fcTable->horizontalHeader()->setSectionResizeMode(0, QHeaderView::ResizeToContents); m_fcTable->horizontalHeader()->setSectionResizeMode(2, QHeaderView::ResizeToContents);   // "Mon 00:00" and "0.00 - 0.86" must not be elided
         m_fcTable->horizontalHeader()->setMinimumSectionSize(40); m_fcTable->setHorizontalScrollBarPolicy(Qt::ScrollBarAsNeeded);
@@ -451,7 +452,7 @@ private:
             const QDate date = first.addDays(d);
             const QDateTime noon = QDateTime(date, QTime(12, 0), zone).toUTC();
             QDateTime darkFrom, darkTo;
-            int dark = 0, covered = 0, run = 0, best = 0, nm = 99; double sq = 0, smin = 0, smax = 0;
+            int dark = 0, covered = 0, run = 0, best = 0, nm = 99; double sq = 0, smin = 0, smax = 0, gmax = 0;
             for (int k = 0; k < 25; ++k) {
                 const QDateTime t = noon.addSecs(k * 3600);
                 if (sunAlt(t.addSecs(1800)) >= -12) { run = 0; continue; }
@@ -460,7 +461,7 @@ private:
                 if (t.addSecs(3600) <= now) continue;                                   // hours already gone tonight
                 ++dark; const Weather::Hour* h = Weather::at(hrs, t);
                 if (!h || std::abs(h->utc.secsTo(t)) > 1800 || h->models.size() < 3) { run = 0; continue; }   // past ECMWF's 15 days only GFS is left: one model is no outlook
-                ++covered; sq += h->quality; smin += h->qMin; smax += h->qMax; nm = std::min(nm, int(h->models.size()));
+                ++covered; sq += h->quality; smin += h->qMin; smax += h->qMax; gmax = std::max(gmax, h->gust); nm = std::min(nm, int(h->models.size()));
                 run = h->quality >= 0.5 ? run + 1 : 0; best = std::max(best, run);
             }
             if (dark == 0 || covered * 2 < dark) { if (d == 0) continue; break; }          // night over, or past the end of the forecast
@@ -470,6 +471,7 @@ private:
             put(1, darkFrom.toTimeZone(zone).toString("HH:mm") + " - " + darkTo.toTimeZone(zone).toString("HH:mm"));
             put(2, QString::number(q, 'f', 2), tint(q)); put(3, QString("%1 h").arg(best), best >= 2 ? tint(1) : best == 1 ? tint(0.4) : tint(0));
             put(4, QString("%1 - %2").arg(smin / covered, 0, 'f', 2).arg(smax / covered, 0, 'f', 2)); put(5, QString::number(nm));
+            put(6, QString::number(gmax, 'f', 0), gmax > Weather::kGustLimitMs ? tint(0) : tint(1));
             if (next.isEmpty() && best >= 2)
                 next = QString("<b>%1</b>: about %2 h of dark sky at quality 0.5 or more (%3 models%4).")
                            .arg(d == 0 ? QString("Tonight might be usable") : "Next night that might be usable: " + date.toString("ddd d MMM"))
@@ -500,7 +502,8 @@ private:
             m_fcTable->item(row, 0)->setData(Qt::UserRole, sunAlt(h.utc.addSecs(1800)) > 0 && !wet);  // dry daylight: hidden unless asked for; rain always shows
             put(2, h.models.isEmpty() ? "-" : QString("%1 - %2").arg(h.qMin, 0, 'f', 2).arg(h.qMax, 0, 'f', 2));
             put(3, QString::number(h.cloud, 'f', 0)); put(4, QString::number(h.low, 'f', 0)); put(5, QString::number(h.mid, 'f', 0)); put(6, QString::number(h.high, 'f', 0)); put(7, QString::number(h.precipProb, 'f', 0), wet ? tint(0) : QColor());
-            for (int i = 0; i < ids.size(); ++i) { if (h.models.contains(ids[i])) put(8 + i, QString::number(h.models[ids[i]], 'f', 2), tint(h.models[ids[i]])); else put(8 + i, "-"); }
+            put(8, QString::number(h.wind, 'f', 0)); put(9, QString::number(h.gust, 'f', 0), h.gust > Weather::kGustLimitMs ? tint(0) : QColor());   // red: too windy to put the rig out
+            for (int i = 0; i < ids.size(); ++i) { if (h.models.contains(ids[i])) put(10 + i, QString::number(h.models[ids[i]], 'f', 2), tint(h.models[ids[i]])); else put(10 + i, "-"); }
             ++row;
         }
         applyDaylight();

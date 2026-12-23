@@ -723,6 +723,21 @@ QJsonObject cmdBriefing(const Parsed& p, const Cmd& c)
     // forecast hours with gusts, and the next hours of rain at 15-minute resolution
     QVector<Weather::Hour> hrs; const QJsonObject fr = Weather::fetch(o.site.latDeg, o.site.lonDeg, 3, 0, originDataDir(), &hrs);
     const QJsonObject wx = S["weather"].toObject();
+    // wind: houses funnel it at the site and a tripod blown over is a write-off, so forecast gusts over Weather::kGustLimitMs (now to dawn) or an airport estimate over it keep the rig in
+    double gustMax = 0; QString gustFrom, gustTo, calmFrom;
+    for (const Weather::Hour& h : hrs) {
+        if (h.utc.addSecs(3600) <= now || h.utc >= darkEnd) continue;
+        gustMax = std::max(gustMax, h.gust);
+        if (h.gust > Weather::kGustLimitMs) { if (gustFrom.isEmpty()) gustFrom = loc(h.utc); gustTo = loc(h.utc.addSecs(3600)); calmFrom.clear(); }
+        else if (!gustFrom.isEmpty() && calmFrom.isEmpty()) calmFrom = loc(h.utc);
+    }
+    const QJsonObject mw = Weather::metarWind(o.site.latDeg, o.site.lonDeg, originDataDir());
+    const bool windy = !gustFrom.isEmpty() || mw["over_limit"].toBool();
+    const QString windLine = QString("Wind: forecast gusts up to %1 m/s (%2 mph) before dawn%3; limit %4 m/s (%5 mph), set low because the houses funnel the wind and a fall would be a write-off.%6%7\n")
+                                 .arg(gustMax, 0, 'f', 0).arg(gustMax * 2.237, 0, 'f', 0).arg(gustFrom.isEmpty() ? QString() : ", over the limit " + gustFrom + "-" + gustTo)
+                                 .arg(Weather::kGustLimitMs, 0, 'f', 0).arg(Weather::kGustLimitMs * 2.237, 0, 'f', 0)
+                                 .arg(mw["ok"].toBool() ? " Airports now: " + mw["why"].toString() + (mw["over_limit"].toBool() ? " (over the limit)." : ".") : QString())
+                                 .arg(!calmFrom.isEmpty() && !mw["over_limit"].toBool() ? " Forecast below the limit from " + calmFrom + "." : QString());
     QString subject, body;
     const QString title = QDateTime(o.date, QTime(12, 0), zone).toString("dddd d MMMM");
     const QString moonLine = QString("Moon: %1, %2% lit; rises %3, sets %4 (%5)").arg(sm["moon_phase"].toString()).arg(int(sm["moon_illumination"].toDouble() * 100 + 0.5)).arg(locJ(sm["moonrise"]), locJ(sm["moonset"]),
@@ -764,15 +779,17 @@ QJsonObject cmdBriefing(const Parsed& p, const Cmd& c)
             const QJsonObject h = hv.toObject(); const QDateTime a = parseZ(h["utc"].toString().left(19) + "Z");
             if (a.addSecs(3600) > std::max(darkStart, now) && a < darkEnd && h["low"].toDouble() < 30 && h["quality"].toDouble() >= o.minQuality) { clearsFrom = loc(a); break; }
         }
-        const QString verdict = wet ? "KEEP IT IN" : risky ? "RAIN RISK" : best >= 90 && !gloom ? "WORTH PUTTING OUT" : best >= 40 ? "MARGINAL" : "POOR FORECAST";
+        const QString verdict = wet ? "KEEP IT IN" : windy ? "TOO WINDY" : risky ? "RAIN RISK" : best >= 90 && !gloom ? "WORTH PUTTING OUT" : best >= 40 ? "MARGINAL" : "POOR FORECAST";
         QString when; for (const Win& w : wins) when += (when.isEmpty() ? "" : ", ") + loc(w.a) + "-" + loc(w.b);
         const QString rainSpan = riskFrom + "-" + riskTo;      // the risky hours include the wet ones
-        subject = QString("[Origin] Dusk: %1%2%3%4").arg(verdict, wet || risky ? QString(" - rain %1 (up to %2%)").arg(rainSpan).arg(maxProb, 0, 'f', 0) : QString(),
+        subject = QString("[Origin] Dusk: %1%2%3%4").arg(verdict, (wet || risky ? QString(" - rain %1 (up to %2%)").arg(rainSpan).arg(maxProb, 0, 'f', 0) : QString())
+                                                                   + (windy ? QString(" - gusts to %1 m/s").arg(std::max(gustMax, mw["gust_ms"].toDouble()), 0, 'f', 0) : QString()),
                                                      wins.isEmpty() ? (wet || risky ? QString() : QString(" - no usable hours forecast (but it has been wrong before)")) : " - clear " + when,
                                                      gloom ? " - North Sea stratocumulus, clearing doubtful" : "");
         const QString afterNote = afterRain > 0 ? QString(" The clear spell after it (%1 min) is only worth it if someone puts the telescope out once the rain has passed.").arg(afterRain) : QString();
         body = QString("%1 (night of %2)\n\nVERDICT: %3\n").arg(verdict, title,
                  wet ? "keep the telescope in: rain is forecast " + rainSpan + " (>= 50% chance or >= 0.2 mm in an hour) and parking does not keep it dry." + afterNote
+                 : windy ? "keep the telescope in: the gusts are over the limit (see Wind below) and a tripod blown over is a write-off. Parking does not make a gust safe."
                  : risky ? QString("do not leave it out unattended: up to %1% chance of rain %2.").arg(maxProb, 0, 'f', 0).arg(rainSpan) + afterNote
                  : best >= 90 && !gloom ? "put the telescope out." : best >= 90 ? "the forecast is good, but the low cloud now overhead is the kind the models clear too soon (see below); worth trying, expect less than forecast."
                  : best >= 40 ? "only short gaps are forecast; worth trying."
@@ -780,6 +797,7 @@ QJsonObject cmdBriefing(const Parsed& p, const Cmd& c)
                  : "the forecast is poor, but forecasts here have often been too pessimistic, so it is not a reason to stay in. Trying costs only the put-out; if it is out and answering, autorun will image whatever breaks.");
         body += QString("Sunset %1, astronomical dark %2 to %3. %4 of the %5 dark minutes are forecast usable; longest clear stretch %6 min.\n").arg(loc(sunset), loc(darkStart), loc(darkEnd)).arg(total).arg(int(darkStart.secsTo(darkEnd) / 60)).arg(best);
         if (wx.contains("rain_from")) body += "Rain is forecast from " + locJ(wx["rain_from"]) + ".\n";
+        body += windLine;
         if (const QJsonObject sat = Weather::satelliteCloud(o.site.latDeg, o.site.lonDeg, originDataDir()); sat["ok"].toBool())
             body += QString("Satellite (Meteosat cloud mask, %1): %2% cloud within 5 km, %3% within 15 km, %4% within 30 km.\n").arg(loc(QDateTime::fromString(sat["seen_time"].toString(), Qt::ISODate)))
                         .arg(std::round(sat["cover_5km"].toDouble() * 100)).arg(std::round(sat["cover_15km"].toDouble() * 100)).arg(std::round(sat["cover_30km"].toDouble() * 100));
@@ -787,12 +805,13 @@ QJsonObject cmdBriefing(const Parsed& p, const Cmd& c)
                                    "the models tend to clear it too soon (3 Nov: forecast clear 00-03, overcast all night)%2. Showers can fall from it even when the forecast says 0-2%.\n")
                            .arg(nsc["why"].toString(), clearsFrom.isEmpty() ? QString() : ". The forecast has the low cloud gone from " + clearsFrom + ": treat that as doubtful");
         { const QJsonObject acc = forecastAccuracy(); body += "\n" + trackRecordLine(acc) + "\n"; }
-        body += "\nUsable windows (local): " + (when.isEmpty() ? "none" : when) + "\n\nHour by hour (local): mean cloud (low/mid/high) of 7 models, rain chance, blended quality (range across models)\n";
+        body += "\nUsable windows (local): " + (when.isEmpty() ? "none" : when) + "\n\nHour by hour (local): mean cloud (low/mid/high) of 7 models, rain chance, blended quality (range across models), gust\n";
         for (const QJsonValue& hv : wx["hours"].toArray()) {
             const QJsonObject h = hv.toObject();
-            body += QString("  %1  %2% (%3/%4/%5)  rain %6%  %7 (models %8-%9)  %10\n").arg(loc(parseZ(h["utc"].toString().left(19) + "Z")), QString::number(h["cloud"].toDouble(), 'f', 0).rightJustified(3), QString::number(h["low"].toDouble(), 'f', 0),
+            body += QString("  %1  %2% (%3/%4/%5)  rain %6%  %7 (models %8-%9)  gust %11 m/s%12  %10\n").arg(loc(parseZ(h["utc"].toString().left(19) + "Z")), QString::number(h["cloud"].toDouble(), 'f', 0).rightJustified(3), QString::number(h["low"].toDouble(), 'f', 0),
                          QString::number(h["mid"].toDouble(), 'f', 0), QString::number(h["high"].toDouble(), 'f', 0), QString::number(h["precip_prob"].toDouble(), 'f', 0), QString::number(h["quality"].toDouble(), 'f', 2),
-                         QString::number(h["q_min"].toDouble(), 'f', 2), QString::number(h["q_max"].toDouble(), 'f', 2), h["quality"].toDouble() >= o.minQuality ? "usable" : "");
+                         QString::number(h["q_min"].toDouble(), 'f', 2), QString::number(h["q_max"].toDouble(), 'f', 2), h["quality"].toDouble() >= o.minQuality ? "usable" : "")
+                         .arg(h["gust_ms"].toDouble(), 0, 'f', 0).arg(h["gust_ms"].toDouble() > Weather::kGustLimitMs ? " (too windy)" : "");
         }
         if (!S["plan"].toArray().isEmpty()) {
             body += "\nPlan for the usable hours:\n";
@@ -812,15 +831,16 @@ QJsonObject cmdBriefing(const Parsed& p, const Cmd& c)
             if (rainFrom.isEmpty() && (h.precipProb >= 50 || h.precip >= 0.2)) rainFrom = loc(h.utc);
         }
         double ncMm = 0; QString ncFrom; for (const auto& q : nc) { ncMm += q.second; if (ncFrom.isEmpty() && q.second >= 0.1) ncFrom = loc(q.first); }
-        const bool unsafe = !rainFrom.isEmpty() || ncMm >= 0.2, caution = !unsafe && (maxProb >= 25 || maxGust > 12 || minDew < 1.0);
+        const bool unsafe = !rainFrom.isEmpty() || ncMm >= 0.2 || windy, caution = !unsafe && (maxProb >= 25 || minDew < 1.0);
         const QString verdict = unsafe ? "NOT SAFE" : caution ? "CAUTION" : "SAFE";
         int usableAfter = 0; for (const QJsonValue& hv : wx["hours"].toArray()) { const QJsonObject h = hv.toObject(); const QDateTime a = parseZ(h["utc"].toString().left(19) + "Z");
             if (h["quality"].toDouble() >= o.minQuality && a.addSecs(3600) > now) usableAfter += 60; }
-        subject = QString("[Origin] %1: %2 to put out%3").arg(nightAt.toTimeZone(zone).toString("HH:mm"), verdict, unsafe ? (ncFrom.isEmpty() ? " - rain from " + rainFrom : " - rain within 3 h (" + ncFrom + ")") : caution ? "" : QString(" - dry until %1").arg(loc(darkEnd)));
+        subject = QString("[Origin] %1: %2 to put out%3").arg(nightAt.toTimeZone(zone).toString("HH:mm"), verdict, unsafe ? (windy && rainFrom.isEmpty() && ncMm < 0.2 ? QString(" - gusts to %1 m/s").arg(std::max(gustMax, mw["gust_ms"].toDouble()), 0, 'f', 0) : ncFrom.isEmpty() ? " - rain from " + rainFrom : " - rain within 3 h (" + ncFrom + ")") : caution ? "" : QString(" - dry until %1").arg(loc(darkEnd)));
         body = QString("%1 for leaving the telescope out tonight (%2).\n\n").arg(verdict, title);
-        body += unsafe ? "VERDICT: keep it in (or take it in before the rain).\n" : caution ? "VERDICT: possible, but keep an eye on it.\n" : "VERDICT: safe to put out; no rain forecast before dawn.\n";
+        body += unsafe ? (windy ? "VERDICT: keep it in (or take it in now): too windy.\n" : "VERDICT: keep it in (or take it in before the rain).\n") : caution ? "VERDICT: possible, but keep an eye on it.\n" : "VERDICT: safe to put out; no rain forecast before dawn.\n";
         body += QString("\nNext %1 forecast hours (to %2): rain chance up to %3%, %4 mm in total, wind gusts up to %5 m/s (%6 mph), lowest temperature-dew point margin %7 degC, humidity up to %8%, visibility down to %9 km.\n")
                     .arg(n).arg(loc(horizon)).arg(maxProb, 0, 'f', 0).arg(sumMm, 0, 'f', 1).arg(maxGust, 0, 'f', 0).arg(maxGust * 2.237, 0, 'f', 0).arg(minDew, 0, 'f', 1).arg(maxHum, 0, 'f', 0).arg(minVis / 1000, 0, 'f', 0);
+        body += windLine;
         if (!rainFrom.isEmpty()) body += "Rain (>= 50% chance or >= 0.2 mm) first forecast at " + rainFrom + ".\n";
         if (!nc.isEmpty()) body += QString("Next 3 hours at 15-minute resolution: %1 mm%2.\n").arg(ncMm, 0, 'f', 1).arg(ncFrom.isEmpty() ? ", dry" : ", first rain at " + ncFrom);
         body += QString("Usable imaging sky still forecast: %1 min.\n").arg(usableAfter);

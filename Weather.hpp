@@ -62,6 +62,16 @@ QJsonObject satelliteCloud(double latDeg, double lonDeg, const QString& cacheDir
 /// or more (4 stations at least). Returns {ok, pattern, stations, pressure_hpa, wind_from_deg, wind_kt, sc_stations, base_ft, why}.
 QJsonObject northSeaStratocumulus(double latDeg, double lonDeg, const QString& cacheDir);
 
+/// Forecast gust (10 m) above which the rig should not be put out or left out: nearby houses funnel the wind at the site and a tripod blown over is a write-off
+/// (22-23 Dec 2026: forecast gusts 13 m/s with 16 kt observed at Cambridge was a clear no). Kept low because the funnelled gusts exceed the 10 m open-site forecast.
+constexpr double kGustLimitMs = 9.0;
+/// Observed mean winds are turned into an estimated gust with this factor (Open-Meteo's gust/mean ratio here is about 1.9); METARs report gusts only when they are 10 kt over the mean.
+constexpr double kGustFactor = 1.8;
+
+/// Wind now from the airports within 60 km reporting in the last 90 min (the reports metarNowcast caches): {ok, stations, wind_kt (median mean), gust_kt (highest reported, or null),
+/// gust_ms (the larger of the highest reported gust and median mean x kGustFactor), over_limit (gust_ms > kGustLimitMs), why}.
+QJsonObject metarWind(double latDeg, double lonDeg, const QString& cacheDir);
+
 QJsonObject toJson(const Hour& h);
 
 /// Night cloud cover from an IoA all-sky frame (JPEG) taken at `utc`: the share of catalogue stars (V <= 3.5, altitude > 25 deg) seen at their predicted pixels.
