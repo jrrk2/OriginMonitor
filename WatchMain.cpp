@@ -446,23 +446,24 @@ private:
     // one row per night to the end of the forecast: when might the sky be usable again (an outlook, the forecast is not trusted for more)
     template <typename SunAlt> void showNights(const QVector<Weather::Hour>& hrs, const QTimeZone& zone, const QDateTime& now, SunAlt sunAlt)
     {
-        m_fcNights->setRowCount(0); QString next;
+        m_fcNights->setRowCount(0); QString next, windy;   // windy: the first night clear enough but with gusts over the limit, named so it is not mistaken for missing
         const QDate first = now.toTimeZone(zone).addSecs(-12 * 3600).date();          // the night we are in (until local noon)
         for (int d = 0; d < 16; ++d) {
             const QDate date = first.addDays(d);
             const QDateTime noon = QDateTime(date, QTime(12, 0), zone).toUTC();
             QDateTime darkFrom, darkTo;
-            int dark = 0, covered = 0, run = 0, best = 0, nm = 99; double sq = 0, smin = 0, smax = 0, gmax = 0;
+            int dark = 0, covered = 0, run = 0, best = 0, safeRun = 0, safeBest = 0, nm = 99; double sq = 0, smin = 0, smax = 0, gmax = 0;
             for (int k = 0; k < 25; ++k) {
                 const QDateTime t = noon.addSecs(k * 3600);
-                if (sunAlt(t.addSecs(1800)) >= -12) { run = 0; continue; }
+                if (sunAlt(t.addSecs(1800)) >= -12) { run = safeRun = 0; continue; }
                 if (!darkFrom.isValid()) darkFrom = t;
                 darkTo = t.addSecs(3600);
                 if (t.addSecs(3600) <= now) continue;                                   // hours already gone tonight
                 ++dark; const Weather::Hour* h = Weather::at(hrs, t);
-                if (!h || std::abs(h->utc.secsTo(t)) > 1800 || h->models.size() < 3) { run = 0; continue; }   // past ECMWF's 15 days only GFS is left: one model is no outlook
+                if (!h || std::abs(h->utc.secsTo(t)) > 1800 || h->models.size() < 3) { run = safeRun = 0; continue; }   // past ECMWF's 15 days only GFS is left: one model is no outlook
                 ++covered; sq += h->quality; smin += h->qMin; smax += h->qMax; gmax = std::max(gmax, h->gust); nm = std::min(nm, int(h->models.size()));
                 run = h->quality >= 0.5 ? run + 1 : 0; best = std::max(best, run);
+                safeRun = h->quality >= 0.5 && h->gust <= Weather::kGustLimitMs ? safeRun + 1 : 0; safeBest = std::max(safeBest, safeRun);   // clear and calm enough to put the rig out
             }
             if (dark == 0 || covered * 2 < dark) { if (d == 0) continue; break; }          // night over, or past the end of the forecast
             const double q = sq / covered; const int r = m_fcNights->rowCount(); m_fcNights->insertRow(r);
@@ -472,12 +473,15 @@ private:
             put(2, QString::number(q, 'f', 2), tint(q)); put(3, QString("%1 h").arg(best), best >= 2 ? tint(1) : best == 1 ? tint(0.4) : tint(0));
             put(4, QString("%1 - %2").arg(smin / covered, 0, 'f', 2).arg(smax / covered, 0, 'f', 2)); put(5, QString::number(nm));
             put(6, QString::number(gmax, 'f', 0), gmax > Weather::kGustLimitMs ? tint(0) : tint(1));
-            if (next.isEmpty() && best >= 2)
-                next = QString("<b>%1</b>: about %2 h of dark sky at quality 0.5 or more (%3 models%4).")
+            const QString name = d == 0 ? QString("tonight") : date.toString("ddd d MMM");
+            if (next.isEmpty() && safeBest >= 2)
+                next = QString("<b>%1</b>: about %2 h of dark sky at quality 0.5 or more with gusts within %3 m/s (%4 models%5).")
                            .arg(d == 0 ? QString("Tonight might be usable") : "Next night that might be usable: " + date.toString("ddd d MMM"))
-                           .arg(best).arg(nm).arg(d >= 5 ? QString("; little skill this far ahead") : QString());
+                           .arg(safeBest).arg(Weather::kGustLimitMs, 0, 'f', 0).arg(nm).arg(d >= 5 ? QString("; little skill this far ahead") : QString());
+            else if (next.isEmpty() && windy.isEmpty() && best >= 2)
+                windy = QString(" Clear enough %1 (%2 h), but the gusts are over %3 m/s, too windy to put the rig out.").arg(name).arg(best).arg(Weather::kGustLimitMs, 0, 'f', 0);
         }
-        m_fcNext->setText(next.isEmpty() ? QString("<b>No night in the forecast reaches 2 hours of quality 0.5</b> (%1 nights ahead).").arg(m_fcNights->rowCount()) : next);
+        m_fcNext->setText((next.isEmpty() ? QString("<b>No night in the forecast reaches 2 hours of quality 0.5 with gusts within %1 m/s</b> (%2 nights ahead).").arg(Weather::kGustLimitMs, 0, 'f', 0).arg(m_fcNights->rowCount()) : next) + windy);
     }
     void reloadForecast()
     {
