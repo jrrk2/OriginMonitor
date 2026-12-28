@@ -33,7 +33,7 @@ const QHash<QString, int>& priorities()
     return p;
 }
 
-struct Target { QString name, key, type, seen; double ra = 0, dec = 0, size = 0; int prio = 3, colour = 0, boost = 0; double faint = 0.5, boostMoon = 1.0; bool boosted = false, narrowband = false, cluster = false; };   // faint: 0 = bright (high surface brightness: clusters, compact nebulae), 1 = faint (extended nebulae)
+struct Target { QString name, key, type, seen; double ra = 0, dec = 0, size = 0; int prio = 3, colour = 0, boost = 0; double faint = 0.5, boostMoon = 1.0; bool boosted = false, narrowband = false, cluster = false, fresh = false; };   // fresh: never imaged, or under its need   // faint: 0 = bright (high surface brightness: clusters, compact nebulae), 1 = faint (extended nebulae)
 
 QMap<QString, int> g_boost;   // catalogue id -> priority added (the user's wish list, e.g. M1 +5)
 QMap<QString, double> g_boostMoon;   // catalogue id -> the boost counts only while the Moon is down or at most this fraction lit (1 = always)
@@ -77,9 +77,9 @@ void applyNovelty(QList<Target>& targets)
     for (Target& t : targets) {
         const QString id = catalogId(t.key.isEmpty() ? t.name : t.key);
         if (g_boost.contains(id)) { t.prio += g_boost[id]; t.boost = g_boost[id]; t.boostMoon = g_boostMoon.value(id, 1.0); t.boosted = true; }   // the user's own priority boost: it wins whenever the target is observable (and the Moon does not adjust it)
-        if (id.isEmpty() || !last.contains(id)) { t.prio += 4; t.seen = "new"; continue; }
+        if (id.isEmpty() || !last.contains(id)) { t.prio += 4; t.seen = "new"; t.fresh = true; continue; }
         const double need = 900.0 + 2700.0 * std::clamp(t.faint, 0.0, 1.0);
-        if (covered[id] < need) { t.prio += 4; t.seen = QString("%1 of %2 min").arg(covered[id] / 60, 0, 'f', 0).arg(need / 60, 0, 'f', 0); continue; }   // under-covered counts as new
+        if (covered[id] < need) { t.prio += 4; t.fresh = true; t.seen = QString("%1 of %2 min").arg(covered[id] / 60, 0, 'f', 0).arg(need / 60, 0, 'f', 0); continue; }   // under-covered counts as new
         const double days = last[id].secsTo(now) / 86400.0;
         t.seen = QString("imaged %1 days ago").arg(days, 0, 'f', days < 10 ? 1 : 0);
         t.prio = std::max(1, t.prio + (days < 3 ? -5 : days < 30 ? -4 : 0));
@@ -273,6 +273,7 @@ private:
 // How well the Moon suits a target over steps [i, i+m): faint targets want a dark sky, bright ones can take the glow (and should use it, leaving the dark hours of a new moon to the faint ones).
 // 1 = ideal (faint with no glow, or bright under strong glow), 0 = worst. The planner moves a priority by kMoonWeight * (fit - 0.5).
 constexpr double kMoonWeight = 8.0;
+constexpr double kFreshTier = 1000.0;   // added to a fresh target's block value: larger than any priority, so fresh beats imaged and priority decides within a group
 double moonFit(double faint, const QVector<double>& glow, int i, int m)
 {
     if (m <= 0) return 0.5;
@@ -422,7 +423,9 @@ QJsonObject schedule(const Options& o)
                 }
                 if (later) continue;
             }
-            const double v = r.prio(i, m) * (0.5 + 0.5 * std::min(1.0, mean / 60)) + (run <= 1.5 * capR ? 2 : 0);
+            // unimaged (or under-covered) targets come first: an imaged one is planned only when no fresh target can fill this slot, so adding to existing stacks is the
+            // fallback (and the backups). Priority, boosts and the Moon order the targets within each group (2026-12-28: the user's rule).
+            const double v = r.prio(i, m) * (0.5 + 0.5 * std::min(1.0, mean / 60)) + (run <= 1.5 * capR ? 2 : 0) + (r.t.fresh ? kFreshTier : 0);
             if (bestRow < 0 || v > bestV) { bestV = v; bestRow = k; bestRun = run; }
         }
         if (bestRow < 0) { ++i; continue; }
