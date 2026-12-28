@@ -345,7 +345,7 @@ public:
             if (!m_fcSky->pixmap().isNull() && !m_fcSky->isHidden()) h += "<p><img src='/img/allsky.jpg' alt='all-sky camera' style='max-width:40%'></p>";
             for (QLabel* l : {m_fcInfo, m_fcNow, m_fcAcc}) if (l && !l->text().isEmpty()) { QTextDocument d; d.setHtml(l->text()); h += "<p>" + esc(d.toPlainText()).replace("\n", "<br>") + "</p>"; }   // the labels are rich text; show their words only
             // the tables as real HTML (the page scrolls as one; nothing is clipped inside a picture): the nights, the hourly columns, then the per-model columns in a fold-out
-            const bool day = q.queryItemValue("daylight") == "1";                  // dry daylight hours are left out unless asked for (rain always shows)
+            const bool day = q.queryItemValue("daylight") == "1";                  // dry, calm daylight hours are left out unless asked for (rain and gusts over the limit always show)
             auto table = [&](QTableWidget* tw, QList<int> cols) {
                 QString t = "<table class=fc><tr>";
                 for (int c : cols) t += "<th>" + esc(tw->horizontalHeaderItem(c) ? tw->horizontalHeaderItem(c)->text() : QString()) + "</th>";
@@ -369,7 +369,7 @@ public:
             h += table(m_fcTable, {0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
             h += "<details><summary>Quality by model</summary>" + table(m_fcTable, {0, 10, 11, 12, 13, 14, 15, 16}) + "</details>";
             h += "<p class=dim>Quality 0..1 = how much of the hour is usable. Green 0.5 or more, amber 0.3-0.5, red below. A red rain cell is rain (chance 40% or more, or 0.1 mm); those hours show even in daylight. "
-                 "Wind and gust are the 10 m forecast; a red gust cell is over " + QString::number(Weather::kGustLimitMs, 'f', 0) + " m/s, too windy to put the rig out (the houses funnel the wind and a fall would be a write-off).</p>";
+                 "Wind and gust are the 10 m forecast; a red gust cell is over " + QString::number(Weather::kGustLimitMs, 'f', 0) + " m/s, too windy to put the rig out, and those hours show even in daylight (the houses funnel the wind and a fall would be a write-off).</p>";
             return html(h, 300);
         }
         if (path == "/img/allsky.jpg") return png(m_fcSky->pixmap().toImage(), true);
@@ -503,7 +503,8 @@ private:
             auto put = [&](int c, const QString& t, const QColor& bg = QColor()) { auto* it = new QTableWidgetItem(t); it->setTextAlignment(Qt::AlignCenter); if (bg.isValid()) { it->setBackground(bg); it->setForeground(Qt::white); } m_fcTable->setItem(row, c, it); };
             put(0, h.utc.toTimeZone(zone).toString("ddd HH:mm")); put(1, QString::number(h.quality, 'f', 2), tint(h.quality));
             const bool wet = h.precipProb >= 40 || h.precip >= 0.1;                                // rain as Weather::quality counts it
-            m_fcTable->item(row, 0)->setData(Qt::UserRole, sunAlt(h.utc.addSecs(1800)) > 0 && !wet);  // dry daylight: hidden unless asked for; rain always shows
+            const bool gusty = h.gust > Weather::kGustLimitMs;                                    // too windy to put the rig out
+            m_fcTable->item(row, 0)->setData(Qt::UserRole, sunAlt(h.utc.addSecs(1800)) > 0 && !wet && !gusty);  // dry, calm daylight: hidden unless asked for; rain and gusts always show
             put(2, h.models.isEmpty() ? "-" : QString("%1 - %2").arg(h.qMin, 0, 'f', 2).arg(h.qMax, 0, 'f', 2));
             put(3, QString::number(h.cloud, 'f', 0)); put(4, QString::number(h.low, 'f', 0)); put(5, QString::number(h.mid, 'f', 0)); put(6, QString::number(h.high, 'f', 0)); put(7, QString::number(h.precipProb, 'f', 0), wet ? tint(0) : QColor());
             put(8, QString::number(h.wind, 'f', 0)); put(9, QString::number(h.gust, 'f', 0), h.gust > Weather::kGustLimitMs ? tint(0) : QColor());   // red: too windy to put the rig out
