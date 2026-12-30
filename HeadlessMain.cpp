@@ -1690,16 +1690,28 @@ RunResult runTarget(const QJsonObject& t, const QDateTime& endUtc, int depth, bo
         if (probing) { if (!cloudSince.isValid()) cloudSince = now; cloudMinTotal += lastTick.secsTo(now) / 60.0; } else if (!undecided) cloudSince = QDateTime();
         lastTick = now;
         dewWatch(t);
-        // rain on the radar worth acting on, --rain-stow minutes away or less: stop imaging, tube straight up (88 deg; the alt-az mount cannot track through the
+        // rain on the radar worth acting on, --rain-stow minutes away or less: stop imaging, tube as near straight up as the firmware goes (82 deg; the alt-az mount cannot track through the
         // zenith, so tracking off), and wait until the radar has been dry for 10 minutes; then back to the target
         if (const RainCall rc = rainCheck(); rc.act && rc.eta <= g_run.rainStowMin) {
             call("sequence", {{"action", "stop"}, {"reason", "rain"}}); call("stack", {}, 60000);
             const QJsonObject m = call("mount_status", {}, 15000)["mount"].toObject();
             const double az = m.isEmpty() ? 180.0 : m["Azm"].toDouble() * 180 / M_PI;
-            const QJsonObject g = call("goto_altaz", {{"alt_deg", 88}, {"az_deg", az}, {"wait", true}, {"timeout", 120}}, 150000);
+            // the tube really up: on 2026-12-30 the goto straight after stopping the sequence was acknowledged and never ran (TaskController -80), reported ok,
+            // and the tube stayed at 53 deg. Settle first, check the altitude after, try twice
+            QJsonObject g; double upAlt = -99;
+            for (int attempt = 0; attempt < 2 && upAlt < 78; ++attempt) {
+                sleepMs(attempt ? 10000 : 4000);
+                // 82: the firmware ignores a goto above about 84 deg (85 and 88 refused with TaskController -80, 83 landed at 84.0; tested 2026-12-30)
+                g = call("goto_altaz", {{"alt_deg", 82}, {"az_deg", az}, {"wait", true}, {"timeout", 120}}, 150000);
+                const QJsonObject ms = call("mount_status", {{"fresh", true}}, 15000)["mount"].toObject();
+                if (!ms.isEmpty()) upAlt = ms["Alt"].toDouble() * 180 / M_PI;
+            }
+            if (upAlt < 78) mailAlert(QString("tube NOT up for the rain (at %1 deg)").arg(upAlt, 0, 'f', 0),
+                                      QString("Rain is due and the run tried twice to point the tube straight up, but the mount reads %1 deg altitude (goto: %2). "
+                                              "It has stopped imaging; the tube is where it was. Cover the rig or bring it in.").arg(upAlt, 0, 'f', 0).arg(g["error"].toString("reported ok")));
             const QJsonObject tr = call("tracking", {{"enabled", false}}, 15000);
             runLog("rain_stow", {{"target", t["key"]}, {"eta_min", rc.eta}, {"total_mm", rc.r["total_mm"]}, {"heavy_min", rc.r["heavy_min"]}, {"goto_ok", g["ok"]}, {"goto_error", g["error"]},
-                                 {"tracking_off", tr["ok"]}});
+                                 {"alt_deg", std::round(upAlt * 10) / 10}, {"tracking_off", tr["ok"]}});
             g_run.current["rain"] = "tube up for the rain"; writeRunState("rain");
             QDateTime dry; RunResult out = RunResult::Done; bool resume = false;
             while (true) {

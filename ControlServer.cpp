@@ -204,6 +204,12 @@ QJsonObject ControlServer::doGoto(const QJsonObject& req)
         if (cur.isEmpty()) continue;
         if (!cur["IsGotoOver"].toBool()) started = true;
         if ((started || t.elapsed() > 8000) && cur["IsGotoOver"].toBool()) {
+            // never seen moving: only a goto to where the mount already points is done. On 2026-12-30 a GotoRaDec to near the zenith was acknowledged,
+            // never started (a TaskController -80 just after), and was reported ok after 8 s with the tube still at 53 deg
+            if (!started && cur.contains("Ra") && cur.contains("Dec")) {
+                const double off = Astro::separationDeg({cur["Ra"].toDouble() * 12.0 / M_PI, cur["Dec"].toDouble() * 180.0 / M_PI}, {ra, dec});
+                if (off > 1.5) return QJsonObject{{"ok", false}, {"error", QString("the mount did not move (%1 deg from the target)").arg(off, 0, 'f', 1)}, {"mount", cur}};
+            }
             // GotoRaDec does not undo an earlier EnableTracking false (goto_altaz, the sky reference hop): on 2026-11-29 every target after 19:01 trailed at the
             // sidereal rate, IsTracking false all night. An RA/Dec goto is always meant to track, so switch it on when the firmware left it off.
             bool fixed = false;
