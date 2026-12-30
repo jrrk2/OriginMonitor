@@ -1941,8 +1941,16 @@ QJsonObject cmdRun(const Parsed& p, const Cmd& c)
                     continue;
                 }
             }
-            // twilight survey: once a night, as soon as the slew guard allows, when at least 8 minutes are left before the block
-            static bool surveyed = false;
+            // twilight survey: once a night, as soon as the slew guard allows, when at least 8 minutes are left before the block. "Once a night" is the night's
+            // run log, not this process: a relaunched run (after a planet session, 30 Dec 2026) surveyed again in full darkness
+            static bool surveyed = [] {
+                QFile lf(g_run.logPath);
+                if (lf.open(QIODevice::ReadOnly)) while (!lf.atEnd()) {
+                    const QJsonObject o = QJsonDocument::fromJson(lf.readLine()).object();
+                    if (o["decision"].toString() == "twilight_survey" && o["ok"].toBool()) { runLog("twilight_survey_skipped", {{"why", "already surveyed tonight, " + o["time"].toString()}}); return true; }
+                }
+                return false;
+            }();
             if (!surveyed && str(p, "twilight-survey", "on") != "off" && leftMin >= 8 && tooEarlyToSlew(str(p, "not-before", "dusk"), g_run.o.site).isEmpty()) {
                 surveyed = true;
                 const Cmd* sc = findCmd("survey");
