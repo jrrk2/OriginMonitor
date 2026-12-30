@@ -82,6 +82,11 @@ private:
     double m_minTransparency = 0.5;
     bool m_mountAligned = true;
     double m_fixRa = 0, m_fixDec = 0; QDateTime m_fixAt;   // latest plate-solved pointing
+    // each target's own moonless sky ("<stack dir name>|iso800" -> the last 15 rates): the one dark baseline is the darkest patch of sky seen, and a target beside a bright
+    // star (the Horsehead by Alnitak, 160 ADU/s against a baseline of about 10) reads far above it with no Moon at all, so moon glow is judged against the target's own sky
+    QMap<QString, QList<double>> m_targetDark;
+    static constexpr int kTargetDarkMin = 5, kTargetDarkKeep = 15;
+    static constexpr double kTargetGlow = 1.0;               // moonlight that doubles the target's own sky; up to that the stack's weighting copes (28 Dec Horsehead: +25-50%, a clean stack)
     QMap<QString, QList<double>> m_darkRecent;                // the last 5 dark-sky rates (exposures of 8 s or more) per ISO, for a baseline that one frame cannot move
     double m_refHfr = 0; int m_refStars = 0;                  // HFR and round-star count of the frame that seeded the current stack (0 when the stack was loaded from disk)
     int m_regFailRun = 0;                                   // consecutive frames with many round stars that could not register to the stack (reset by any frame that registers)

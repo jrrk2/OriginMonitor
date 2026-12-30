@@ -153,14 +153,17 @@ void SkyMonitor::loadSkyMap()
     m_skyMap = o["bins"].toObject();
     const QJsonObject d = o["dark_rate"].toObject();
     for (auto it = d.begin(); it != d.end(); ++it) m_darkRate[it.key()] = it.value().toDouble();
+    const QJsonObject td = o["target_dark"].toObject();
+    for (auto it = td.begin(); it != td.end(); ++it) { QList<double> v; for (const QJsonValue& x : it.value().toArray()) if (x.toDouble() > 0) v << x.toDouble(); if (!v.isEmpty()) m_targetDark[it.key()] = v; }
 }
 
 void SkyMonitor::saveSkyMap() const
 {
     QDir().mkpath(baseDir());
     QJsonObject d; for (auto it = m_darkRate.begin(); it != m_darkRate.end(); ++it) d[it.key()] = it.value();
+    QJsonObject td; for (auto it = m_targetDark.begin(); it != m_targetDark.end(); ++it) { QJsonArray a; for (double x : it.value()) a.append(x); td[it.key()] = a; }
     QFile f(baseDir() + "/sky_map.json");
-    if (f.open(QIODevice::WriteOnly)) f.write(QJsonDocument(QJsonObject{{"bins", m_skyMap}, {"dark_rate", d}}).toJson(QJsonDocument::Indented));
+    if (f.open(QIODevice::WriteOnly)) f.write(QJsonDocument(QJsonObject{{"bins", m_skyMap}, {"dark_rate", d}, {"target_dark", td}}).toJson(QJsonDocument::Indented));
 }
 
 void SkyMonitor::noteSkyMap(double az, double alt, Kind kind, const QDateTime& utc)
@@ -495,7 +498,19 @@ QJsonObject SkyMonitor::process(const QByteArray& fits, double exposureS, int is
 
     // Moon glow is decided here, before the stacking below, and for hazy frames too. Until 2026-11-24 it was set after the frame had been stacked, and only on clear frames, so
     // every moonlit frame went in: 844 of the 1897 in the M1 stack, with the sky up to 30x the dark rate.
-    const bool moonGlow = moonAlt > 0 && moonIll > 0.05 && (excess > 0.3 || gradient > 8);
+    // The target's own moonless sky, once 5 dark frames with real stars (60 or more, the cloud test's bar) have been seen on it, on target; otherwise the one baseline.
+    const QString tdKey = safeName(m_target) + "|" + isoKey;
+    if (dark && bgRate > 0 && exposureS >= 8.0 && focus.stars >= 60 && m_target != "auto" && source != "unknown" && (!m_targetKnown || offTarget < 0.5)
+        && verdict != "light_on" && verdict != "trailed") {
+        QList<double>& v = m_targetDark[tdKey]; v.append(bgRate); while (v.size() > kTargetDarkKeep) v.removeFirst(); ++m_mapDirty;
+    }
+    double glowExcess = excess;
+    if (const QList<double> v = m_targetDark.value(tdKey); v.size() >= kTargetDarkMin) {
+        QList<double> s = v; std::sort(s.begin(), s.end()); const double own = s[s.size() / 4];   // lower quartile: a hazy or lit-up dark frame must not raise it
+        glowExcess = bgRate / own - 1.0; o["target_dark_rate"] = own; o["sky_excess_over_target_dark"] = glowExcess;
+    }
+    const bool ownBaseline = o.contains("target_dark_rate");
+    const bool moonGlow = moonAlt > 0 && moonIll > 0.05 && (glowExcess > (ownBaseline ? kTargetGlow : 0.3) || gradient > 8);
     if ((verdict == "clear" || verdict == "hazy") && moonGlow) verdict = "moon_glow";
 
     // Stack the frame only if it is a usable one: clouds, patchy obstruction and wrong pointing would dilute the stack
