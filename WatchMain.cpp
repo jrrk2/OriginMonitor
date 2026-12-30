@@ -38,6 +38,9 @@
 #include <QListWidget>
 #include <QMainWindow>
 #include <QPainter>
+#include <QNetworkAccessManager>
+#include <QNetworkReply>
+#include <QNetworkRequest>
 #include <QProcess>
 #include <QSaveFile>
 #include <QPlainTextEdit>
@@ -343,6 +346,7 @@ public:
         if (path == "/forecast") {
             QString h = "<h2>Forecast and nowcast</h2>";
             if (!m_fcSky->pixmap().isNull() && !m_fcSky->isHidden()) h += "<p><img src='/img/allsky.jpg' alt='all-sky camera' style='max-width:40%'></p>";
+            if (!m_radar.isNull()) h += "<p><img src='/img/radar.png' alt='rain radar' style='max-width:100%;width:512px'><br><small>" + esc(m_radarNote) + "</small></p>";
             for (QLabel* l : {m_fcInfo, m_fcNow, m_fcAcc}) if (l && !l->text().isEmpty()) { QTextDocument d; d.setHtml(l->text()); h += "<p>" + esc(d.toPlainText()).replace("\n", "<br>") + "</p>"; }   // the labels are rich text; show their words only
             // the tables as real HTML (the page scrolls as one; nothing is clipped inside a picture): the nights, the hourly columns, then the per-model columns in a fold-out
             const bool day = q.queryItemValue("daylight") == "1";                  // dry, calm daylight hours are left out unless asked for (rain and gusts over the limit always show)
@@ -373,6 +377,7 @@ public:
             return html(h, 300);
         }
         if (path == "/img/allsky.jpg") return png(m_fcSky->pixmap().toImage(), true);
+        if (path == "/img/radar.png") return png(m_radar);
         if (path == "/img/lastframe.jpg") return png(m_aPic->pixmap().toImage(), true);
         if (path == "/img/live.jpg") return png(m_live->image(), true);
         if (path.startsWith("/img/stack/") && path.endsWith(".jpg")) {
@@ -390,7 +395,9 @@ private:
         top->addWidget(m_fcInfo, 1); top->addWidget(refresh); v->addLayout(top);
         auto* nowBox = new QHBoxLayout; m_fcSky = new QLabel; m_fcSky->setFixedSize(130, 160); m_fcSky->setScaledContents(true); m_fcSky->hide();
         m_fcNow = new QLabel("nowcast..."); m_fcNow->setWordWrap(true); m_fcNow->setTextFormat(Qt::RichText); m_fcNow->setAlignment(Qt::AlignTop | Qt::AlignLeft);
-        nowBox->addWidget(m_fcSky); nowBox->addWidget(m_fcNow, 1); v->addLayout(nowBox);
+        m_fcRadar = new QLabel; m_fcRadar->setFixedSize(220, 220); m_fcRadar->setScaledContents(true); m_fcRadar->hide();
+        m_fcRadar->setToolTip("Rain radar (RainViewer composite) around the site: rings at 25 and 50 km");
+        nowBox->addWidget(m_fcSky); nowBox->addWidget(m_fcNow, 1); nowBox->addWidget(m_fcRadar); v->addLayout(nowBox);
         m_fcNext = new QLabel; m_fcNext->setWordWrap(true); m_fcNext->setTextFormat(Qt::RichText); v->addWidget(m_fcNext);
         m_fcNights = new QTableWidget(0, 7); m_fcNights->setEditTriggers(QAbstractItemView::NoEditTriggers); m_fcNights->setSelectionMode(QAbstractItemView::NoSelection);
         m_fcNights->setHorizontalHeaderLabels({"Night", "Dark (local)", "Quality", "Clear run", "Range", "Models", "Max gust m/s"});
@@ -483,9 +490,95 @@ private:
         }
         m_fcNext->setText((next.isEmpty() ? QString("<b>No night in the forecast reaches 2 hours of quality 0.5 with gusts within %1 m/s</b> (%2 nights ahead).").arg(Weather::kGustLimitMs, 0, 'f', 0).arg(m_fcNights->rowCount()) : next) + windy);
     }
+    // ---------------------------------------------------------------- Rain radar
+    // RainViewer's free composite (radar of the past 2 hours, 10-minute frames, zoom 7 at most: ~750 m a pixel here) over OpenStreetMap tiles, 512 x 512 px
+    // (~380 km) centred on the site, with rings at 25 and 50 km. Fetched without blocking the window, at most every 10 minutes; the base tiles are kept on disk
+    // (<data>/radar_base) and fetched once, as the OSM tile policy asks. The picture is also written to <data>/radar_latest.png.
+    static constexpr int kRadarZoom = 7, kRadarPx = 512;
+    QNetworkRequest radarRequest(const QUrl& u) { QNetworkRequest rq(u); rq.setHeader(QNetworkRequest::UserAgentHeader, "OriginWatch/1.0 (amateur telescope monitor)"); rq.setTransferTimeout(20000); return rq; }
+    void reloadRadar()
+    {
+        if (m_radarBusy || QDateTime::currentMSecsSinceEpoch() - m_radarFetchedMs < 10 * 60000) return;
+        m_radarBusy = true;
+        QNetworkReply* rep = m_net.get(radarRequest(QUrl("https://api.rainviewer.com/public/weather-maps.json")));
+        connect(rep, &QNetworkReply::finished, this, [this, rep] {
+            rep->deleteLater();
+            const QJsonObject o = QJsonDocument::fromJson(rep->readAll()).object();
+            const QJsonArray past = o["radar"].toObject()["past"].toArray();
+            if (rep->error() != QNetworkReply::NoError || past.isEmpty()) { m_radarBusy = false; m_radarNote = "rain radar unavailable: " + (rep->error() != QNetworkReply::NoError ? rep->errorString() : QString("no frames")); return; }
+            const QJsonObject last = past.last().toObject();
+            fetchRadarTiles(o["host"].toString() + last["path"].toString(), qint64(last["time"].toDouble()));
+        });
+    }
+    void fetchRadarTiles(const QString& base, qint64 frameTime)
+    {
+        const double n = 1 << kRadarZoom, la = m_lat * M_PI / 180;
+        const double X = (m_lon + 180.0) / 360.0 * n * 256, Y = (1 - std::log(std::tan(la) + 1 / std::cos(la)) / M_PI) / 2 * n * 256;   // the site in world pixels
+        const int x0 = int(std::floor((X - kRadarPx / 2) / 256)), x1 = int(std::floor((X + kRadarPx / 2 - 1) / 256));
+        const int y0 = int(std::floor((Y - kRadarPx / 2) / 256)), y1 = int(std::floor((Y + kRadarPx / 2 - 1) / 256));
+        struct Job { int tx, ty; bool radar; };
+        auto jobs = std::make_shared<QList<Job>>(); auto tiles = std::make_shared<QMap<QString, QImage>>(); auto left = std::make_shared<int>(0);
+        const QString cache = m_dir + "/radar_base"; QDir().mkpath(cache);
+        for (int ty = y0; ty <= y1; ++ty) for (int tx = x0; tx <= x1; ++tx) {
+            jobs->append({tx, ty, true});
+            const QString bf = QString("%1/%2_%3_%4.png").arg(cache).arg(kRadarZoom).arg(tx).arg(ty);
+            if (QImage b(bf); !b.isNull()) (*tiles)[QString("b%1_%2").arg(tx).arg(ty)] = b; else jobs->append({tx, ty, false});
+        }
+        auto finish = [this, tiles, X, Y, x0, y0, x1, y1, frameTime, cache]() {
+            QImage img(kRadarPx, kRadarPx, QImage::Format_ARGB32); img.fill(QColor(235, 235, 235));
+            QPainter p(&img); p.setRenderHint(QPainter::Antialiasing);
+            const double ox = X - kRadarPx / 2, oy = Y - kRadarPx / 2;
+            int radarTiles = 0;
+            for (int ty = y0; ty <= y1; ++ty) for (int tx = x0; tx <= x1; ++tx) {
+                const QPointF at(tx * 256 - ox, ty * 256 - oy);
+                if (const QImage b = tiles->value(QString("b%1_%2").arg(tx).arg(ty)); !b.isNull()) { p.setOpacity(0.75); p.drawImage(at, b); }
+                if (const QImage r = tiles->value(QString("r%1_%2").arg(tx).arg(ty)); !r.isNull()) { p.setOpacity(0.9); p.drawImage(at, r); ++radarTiles; }
+            }
+            p.setOpacity(1);
+            const double kmPx = 156543.03392 * std::cos(m_lat * M_PI / 180) / (1 << kRadarZoom) / 1000.0;   // km per pixel at the site
+            const QPointF c(kRadarPx / 2.0, kRadarPx / 2.0);
+            p.setBrush(Qt::NoBrush);
+            for (double km : {25.0, 50.0}) { p.setPen(QPen(QColor(200, 0, 0, 170), 1.5, Qt::DashLine)); p.drawEllipse(c, km / kmPx, km / kmPx); }
+            p.setPen(QPen(QColor(200, 0, 0), 2)); p.drawLine(c - QPointF(7, 0), c + QPointF(7, 0)); p.drawLine(c - QPointF(0, 7), c + QPointF(0, 7));
+            const QDateTime ft = QDateTime::fromSecsSinceEpoch(frameTime, QTimeZone::UTC);
+            const qint64 ageMin = ft.secsTo(QDateTime::currentDateTimeUtc()) / 60;
+            const QString when = QString("Radar %1 UTC (%2 min ago)").arg(ft.toString("HH:mm")).arg(ageMin);
+            QFont f = p.font(); f.setPixelSize(13); f.setBold(true); p.setFont(f);
+            p.fillRect(QRectF(0, 0, kRadarPx, 20), QColor(255, 255, 255, 200)); p.setPen(Qt::black); p.drawText(QRectF(6, 0, kRadarPx - 12, 20), Qt::AlignVCenter | Qt::AlignLeft, when + "   rings 25 / 50 km");
+            f.setPixelSize(10); f.setBold(false); p.setFont(f);
+            p.fillRect(QRectF(0, kRadarPx - 15, kRadarPx, 15), QColor(255, 255, 255, 200));
+            p.drawText(QRectF(4, kRadarPx - 15, kRadarPx - 8, 15), Qt::AlignVCenter | Qt::AlignRight, "Radar: RainViewer   Map: \u00a9 OpenStreetMap contributors");
+            p.end();
+            m_radarBusy = false;
+            if (radarTiles == 0) { m_radarNote = "rain radar unavailable: no radar tiles"; return; }
+            m_radar = img; m_radarFetchedMs = QDateTime::currentMSecsSinceEpoch(); m_radarFrame = frameTime;
+            m_radarNote = when + (ageMin > 30 ? "; stale" : QString()) + ". Rain radar around the site; red rings at 25 and 50 km. Radar: RainViewer; map: \u00a9 OpenStreetMap contributors.";
+            img.save(m_dir + "/radar_latest.png");
+            m_fcRadar->setPixmap(QPixmap::fromImage(img)); m_fcRadar->setToolTip(m_radarNote); m_fcRadar->show();
+        };
+        *left = jobs->size();
+        for (const Job& j : *jobs) {
+            const QUrl u = j.radar ? QUrl(QString("%1/256/%2/%3/%4/2/1_1.png").arg(base).arg(kRadarZoom).arg(j.tx).arg(j.ty))
+                                   : QUrl(QString("https://tile.openstreetmap.org/%1/%2/%3.png").arg(kRadarZoom).arg(j.tx).arg(j.ty));
+            QNetworkReply* rep = m_net.get(radarRequest(u));
+            connect(rep, &QNetworkReply::finished, this, [rep, j, tiles, left, finish, cache] {
+                rep->deleteLater();
+                if (rep->error() == QNetworkReply::NoError) {
+                    const QByteArray body = rep->readAll(); QImage im; im.loadFromData(body, "PNG");
+                    if (!im.isNull()) {
+                        (*tiles)[QString("%1%2_%3").arg(j.radar ? "r" : "b").arg(j.tx).arg(j.ty)] = im;
+                        if (!j.radar) { QFile f(QString("%1/%2_%3_%4.png").arg(cache).arg(kRadarZoom).arg(j.tx).arg(j.ty)); if (f.open(QIODevice::WriteOnly)) f.write(body); }
+                    }
+                }
+                if (--*left == 0) finish();
+            });
+        }
+    }
+
     void reloadForecast()
     {
         m_fcInfo->setText("fetching..."); qApp->processEvents();
+        reloadRadar();
         QVector<Weather::Hour> hrs; const QJsonObject r = Weather::fetch(m_lat, m_lon, 16, m_fcFresh ? 0 : 60, m_dir, &hrs); m_fcFresh = false;
         if (!r["ok"].toBool()) { m_fcInfo->setText("forecast unavailable: " + r["error"].toString()); return; }
         const QTimeZone zone("Europe/London"); const QDateTime now = QDateTime::currentDateTimeUtc();
@@ -808,6 +901,8 @@ private:
     QString m_charger, m_batteryLevel; qint64 m_chargerAtMs = 0; bool m_gateDismissed = false;       // latest ChargerStatus / BatteryLevel from the mount, and when
     Client* m_client = nullptr; QString m_dir; int m_port; double m_lat, m_lon; QTimer m_poll, m_files, m_liveTimer, m_fcTimer;
     QDateTime m_picStamp; QElapsedTimer m_webLive;
+    QLabel* m_fcRadar = nullptr; QImage m_radar; QString m_radarNote; qint64 m_radarFetchedMs = 0, m_radarFrame = 0; bool m_radarBusy = false;
+    QNetworkAccessManager m_net;
     QLabel *m_fcInfo = nullptr, *m_fcAcc = nullptr, *m_fcNow = nullptr, *m_fcSky = nullptr; QTableWidget* m_fcTable = nullptr; bool m_fcFresh = false;
     QLabel* m_fcNext = nullptr; QTableWidget* m_fcNights = nullptr; QCheckBox* m_fcDay = nullptr;
     QLabel *m_conn, *m_tLink, *m_tState, *m_tMount, *m_tBatt, *m_pRaDec, *m_pAltAz, *m_pGoto, *m_pTarget, *m_fPos, *m_cExp, *m_cTemp, *m_sState, *m_sFrames, *m_sLast, *m_sCause, *m_sFocus, *m_sTiming,
