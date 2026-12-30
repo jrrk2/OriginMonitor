@@ -145,6 +145,29 @@ QJsonObject SkyMonitor::stackSummary() const
 
 QString SkyMonitor::mapKey(double az, double alt) { return QString("%1_%2").arg(int(std::floor(az / 10.0)) * 10).arg(int(std::floor(alt / 5.0)) * 5); }
 
+QJsonObject SkyMonitor::setGlowReference(const QString& target, const QStringList& files, double exposureS, int iso, double targetRate, const QDateTime& utc)
+{
+    const QString isoKey = QString("iso%1").arg(iso);
+    if (!m_darkRate.contains(isoKey) || !(m_darkRate[isoKey] > 0)) return {{"ok", false}, {"error", "no dark baseline at " + isoKey}};
+    if (!(exposureS > 0) || !(targetRate > 0)) return {{"ok", false}, {"error", "exposure and target_rate must be positive"}};
+    QList<double> rates; QJsonArray each;
+    for (const QString& p : files) {
+        QFile f(p); if (!f.open(QIODevice::ReadOnly)) { each.append(QJsonObject{{"file", p}, {"error", "unreadable"}}); continue; }
+        const SkyFrame F = analyseFrame(f.readAll());
+        if (!F.valid) { each.append(QJsonObject{{"file", p}, {"error", "not a frame"}}); continue; }
+        const double r = std::max(0.0, F.background - m_blackLevel) / exposureS;
+        rates << r; each.append(QJsonObject{{"file", p}, {"sky_rate", r}, {"stars", int(F.stars.size())}});
+    }
+    if (rates.size() < 3) return {{"ok", false}, {"error", QString("%1 usable frames of %2; 3 needed").arg(rates.size()).arg(files.size())}, {"frames", each}};
+    // the median: one offset can land on something bright (2 deg west of the Horsehead is Alnilam); for an even count the mean of the middle two
+    std::sort(rates.begin(), rates.end());
+    const int n = rates.size(); const double sky = n % 2 ? rates[n / 2] : 0.5 * (rates[n / 2 - 1] + rates[n / 2]);
+    const double glare = std::max(0.0, targetRate - sky), own = glare + m_darkRate[isoKey];
+    m_glowRef = {safeName(target) + "|" + isoKey, own, utc};
+    return {{"ok", true}, {"target", target}, {"iso", iso}, {"offset_sky_rate", sky}, {"target_rate", targetRate}, {"glare_rate", glare}, {"dark_rate", m_darkRate[isoKey]},
+            {"stand_in_moonless_rate", own}, {"frames", each}};
+}
+
 void SkyMonitor::loadSkyMap()
 {
     QFile f(baseDir() + "/sky_map.json");
@@ -504,12 +527,17 @@ QJsonObject SkyMonitor::process(const QByteArray& fits, double exposureS, int is
         && verdict != "light_on" && verdict != "trailed") {
         QList<double>& v = m_targetDark[tdKey]; v.append(bgRate); while (v.size() > kTargetDarkKeep) v.removeFirst(); ++m_mapDirty;
     }
-    double glowExcess = excess;
+    double glowExcess = excess; QString glowBasis = "single_baseline";
     if (const QList<double> v = m_targetDark.value(tdKey); v.size() >= kTargetDarkMin) {
+        glowBasis = "target_dark";
         QList<double> s = v; std::sort(s.begin(), s.end()); const double own = s[s.size() / 4];   // lower quartile: a hazy or lit-up dark frame must not raise it
         glowExcess = bgRate / own - 1.0; o["target_dark_rate"] = own; o["sky_excess_over_target_dark"] = glowExcess;
     }
-    const bool ownBaseline = o.contains("target_dark_rate");
+    else if (m_glowRef.key == tdKey && m_glowRef.own > 0 && m_glowRef.at.isValid() && m_glowRef.at.secsTo(utc) < kGlowRefMaxAgeS) {
+        glowBasis = "offsets"; glowExcess = bgRate / m_glowRef.own - 1.0; o["glow_reference_rate"] = m_glowRef.own; o["sky_excess_over_glow_reference"] = glowExcess;
+    }
+    o["glow_basis"] = glowBasis;
+    const bool ownBaseline = glowBasis != "single_baseline";
     const bool moonGlow = moonAlt > 0 && moonIll > 0.05 && (glowExcess > (ownBaseline ? kTargetGlow : 0.3) || gradient > 8);
     if ((verdict == "clear" || verdict == "hazy") && moonGlow) verdict = "moon_glow";
 

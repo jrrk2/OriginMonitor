@@ -188,7 +188,7 @@ void Sequencer::onFocus(const QJsonObject& o)
     const QJsonObject reg = o["registration"].toObject();
     QJsonObject rec{{"time", QDateTime::currentDateTime().toString(Qt::ISODateWithMs)}, {"state", m_state == State::Shooting ? "shooting" : "probing"},
                     {"file", m_curPath}, {"verdict", verdict}, {"stars", o["stars"].toInt()}, {"hfr_px", o["hfr_px"].toDouble()}, {"sky_rate", o["sky_rate"].toDouble()},
-                    {"cause", o["cause"].toString()}, {"reasons", o["reasons"]}, {"transparency", reg["transparency"].toDouble()}, {"stacked", reg["stacked"].toBool()}, {"frames_in_stack", reg["frames_in_stack"].toInt()},
+                    {"glow_basis", o["glow_basis"].toString()}, {"moon_alt_deg", o["moon_alt_deg"].toDouble()}, {"moon_illumination", o["moon_illumination"].toDouble()}, {"cause", o["cause"].toString()}, {"reasons", o["reasons"]}, {"transparency", reg["transparency"].toDouble()}, {"stacked", reg["stacked"].toBool()}, {"frames_in_stack", reg["frames_in_stack"].toInt()},
                     {"capture_ms", m_curCaptureMs}, {"download_ms", m_curDownloadMs}, {"analysis_ms", analysisMs}, {"cycle_ms", m_curCycleMs}, {"exposure", m_curExp}};
     bool drift = false;
     const double hfr = o["hfr_px"].toDouble();

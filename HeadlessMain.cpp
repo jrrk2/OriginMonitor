@@ -189,6 +189,7 @@ const QList<Cmd>& commands()
                                        O("mail", 'b', "e-mail a summary of the night when the run ends"),
                                        O("sky-ref", 'd', "minutes between sky reference hops on targets wider than the field (0: none): the same altitude, offset in azimuth either side, frames for the stacker's sky level", "0"),
                                        O("sky-ref-size", 'd', "sky reference hops on targets at least this big, arcmin (the field is 75 x 50)", "50"),
+                                       O("glow-ref", 'd', "minutes between glow hops (0: none): with the Moon up, a target with no moonless history whose frames read moon_glow gets one frame 2 deg away in each of 4 directions; their median is the sky without the target's glare, and moon glow is judged against that", "60"),
                                        O("twilight-planets", 'o', "on|off|dusk|dawn shoot the planets (see planets) in the twilight windows: at dusk from the start of the run until the Sun reaches the low end of --planet-sun (the survey follows), at dawn after the last block from the Sun at the low end until the high end (until -9 deg when dawn flats are pending)", "on"),
                                        O("twilight-survey", 'o', "on|off use the wait between the slew guard (Sun -12) and the first block (Sun -18) for the obstruction survey of tonight's places (see survey)", "on"),
                                        O("dark-sky-check", 'o', "on|off at the first block of a moonless night (Moon below -5 deg), at most every --dark-sky-every nights: ~6 min of 20 s frames on the places the glare map doubts (bright on one night only), low in the south and near the zenith, read against the dark baseline into the glare map (a place is glare once it is bright on two nights). Off by default since 2026-11-30: it holds up the first block", "off"),
@@ -245,6 +246,7 @@ const QList<Cmd>& commands()
         v.append({"forecast-accuracy", "planning", "How good the weather forecast has been: compares the archived dusk forecast of each night with the frames the sequencer took (usable fraction per hour). Writes forecast_accuracy.csv/.json in the data dir; reports bias (positive = the sky was better than forecast).", "", false, true, {}});
         v.append({"autorun", "planning", "Dusk launcher for cron (every 5 minutes): once per night, if the telescope is out and reachable, starts the daemon, connects, initializes the mount if needed and starts 'run --unattended --mail' in the background. Does nothing (quietly) when the telescope does not answer, when nothing is observable, when rain is forecast (with --stop-for-rain), or when ~/.config/origin/autorun.off exists. Slews the telescope: only schedule it if that is wanted.", "", true, false,
                   [] { QList<Arg> a = {O("telescope", 's', "telescope host", "192.168.1.195"), O("stop-for-rain", 'b', "do not launch on a rain forecast, and pass --stop-for-rain to the run (off by default)"), O("start-after", 's', "\"dusk\" (autorun begins when the Sun is below --probe-sun-alt; the run itself waits for -12 deg) or a local HH:MM; never act before this", "dusk"), O("probe-sun-alt", 'd', "Sun altitude below which autorun starts: raises the tube, probes with plate solves (exposure scaled to the sky brightness) and initializes; the run still waits for -12", "-7"), O("stop-before-dawn", 'd', "minutes before the end of darkness after which no run is started", "60"),
+                                       O("glow-ref", 'd', "passed to the run: minutes between glow hops (see run; 0: none)", "60"),
                                        O("sky-ref", 'd', "passed to the run: minutes between sky reference hops on targets wider than the field (frames of blank sky at the same altitude either side; 0: none, the default since 2026-11-30: a hop stops the stacking)", "0"),
                                        O("dry-run", 'b', "say what would be done, do nothing"), O("init-fallback", 'o', "off | fake-init: after a failed initialize, fake-initialize, goto sky on the other side of the meridian and retry (UNTESTED on the real mount; off by default)", "off"), O("ignore-time", 'b', "skip the evening/dawn time gates (testing)"), O("no-mail", 'b', "send no e-mails (testing)"), O("iso", 'i', "ISO for the run", "800"), O("max-exposure", 'd', "longest exposure for the run, s", "20")};
                        return a + plannerArgs(); }()});
@@ -1025,6 +1027,7 @@ struct RunState {
     QDateTime lastDewCheck; bool dewAlerted = false, dewRisk = false;       // dewWatch()
     double skyRefMin = 0;                                   // --sky-ref
     double skyRefSize = 50;                                 // --sky-ref-size
+    double glowRefMin = 60;                                 // --glow-ref
 };
 RunState g_run;
 
@@ -1326,6 +1329,35 @@ QJsonObject skyRefHop(const QJsonObject& t, double exposure, int iso)
     return {{"ok", !frames.isEmpty()}, {"frames", frames.size()}, {"alt_deg", alt}, {"daz_deg", daz}, {"separation_deg", sep}, {"error", err}};
 }
 
+// Glow hop (--glow-ref): a target beside a bright star (the Horsehead by Alnitak) reads far above the one dark baseline with no Moon at all, so once the Moon is up
+// every frame of it would be moon_glow. Until the target has a moonless history of its own (SkyMonitor's target_dark), one frame of blank sky 2 deg away in each
+// of four directions (east and west at the same altitude, 2 deg up and down: the altitude gradient cancels in the pair) measures the sky as it is now without
+// the target's glare; the daemon takes their median (one may land on something bright) and judges moon glow against glare + dark baseline. Not stacked: the
+// live target is "sky_ref" meanwhile. The caller has stopped the sequence, and goes back to the target and calls glow_reference with the files after.
+QJsonObject glowHop(const QJsonObject& t, double exposure, int iso)
+{
+    const QJsonObject m = call("mount_status", {}, 15000)["mount"].toObject();
+    const double alt = m["Alt"].toDouble() * 180 / M_PI, az = m["Azm"].toDouble() * 180 / M_PI;
+    if (m.isEmpty() || alt > 84 || alt < 17) return {{"ok", false}, {"error", QString("altitude %1 deg").arg(alt, 0, 'f', 1)}};
+    const double sep = std::max(2.0, t["size_arcmin"].toDouble() / 120.0 + 1.3);    // clear of the target and of the field's half-diagonal (0.77 deg)
+    const double daz = std::min(60.0, sep / std::cos(alt * M_PI / 180));
+    const QList<std::pair<double, double>> at{{alt, az - daz}, {alt, az + daz}, {alt + sep, az}, {alt - sep, az}};
+    call("monitor", {{"auto_stack", false}}); call("target", {{"name", "sky_ref"}});
+    QJsonArray files; QString err;
+    for (const auto& [a, z] : at) {
+        const QJsonObject g = call("goto_altaz", {{"alt_deg", a}, {"az_deg", std::fmod(z + 360.0, 360.0)}, {"wait", true}, {"timeout", 120}}, 150000);
+        if (!g["ok"].toBool()) { err = "goto_altaz: " + g["error"].toString(); continue; }
+        const QJsonObject f = call("snapshot", {{"exposure", exposure}, {"iso", iso}, {"timeout", int(exposure) + 40}}, (int(exposure) + 60) * 1000);
+        if (!f["ok"].toBool() || !f["path"].toString().endsWith(".fits", Qt::CaseInsensitive)) { err = "snapshot: " + f["error"].toString(); continue; }
+        files.append(f["path"].toString());
+        const QJsonObject rec{{"time", QDateTime::currentDateTimeUtc().toString(Qt::ISODate)}, {"target", t["key"]}, {"file", f["path"].toString()}, {"kind", "glow"},
+                              {"exposure", exposure}, {"iso", iso}, {"alt_deg", a}, {"az_deg", std::fmod(z + 360.0, 360.0)}, {"separation_deg", sep}};
+        QFile out(originDataDir() + "/sky_refs.jsonl");
+        if (out.open(QIODevice::Append)) out.write(QJsonDocument(rec).toJson(QJsonDocument::Compact) + "\n");
+    }
+    return {{"ok", files.size() >= 3}, {"files", files}, {"alt_deg", alt}, {"separation_deg", sep}, {"error", files.size() >= 3 ? QString() : (err.isEmpty() ? QString("too few frames") : err)}};
+}
+
 // Dew watch, every 10 min of a block: the environment sensor (air, dew point, humidity, the corrector's front cell) and the dew heater (Auto/Manual, aggression
 // 1-10, output 0-2). The front cell is what fogs: on 2026-11-29, air at the dew point all night (100%), the heater flat out at 2.0 kept it at ~41 C, 33 C clear,
 // so the optics stayed dry. A front cell within 2 C of the dew point is a dew risk: the "dew" records say dew_suspected (the frames of that time are suspect), one alert mail.
@@ -1418,7 +1450,7 @@ RunResult runTarget(const QJsonObject& t, const QDateTime& endUtc, int depth, bo
         const QString bad = recoverCapture("the sequence would not start");
         if (!bad.isEmpty()) return captureFailed(bad);
     }
-    int trailedFrames = 0, regotos = 0; bool defocusIsCloud = false; QDateTime cloudSince, blockCloudStart, lastSkyRef; double cloudMinTotal = 0; QDateTime lastTick = QDateTime::currentDateTimeUtc();
+    int trailedFrames = 0, regotos = 0; bool defocusIsCloud = false; QDateTime cloudSince, blockCloudStart, lastSkyRef, lastGlowRef; double cloudMinTotal = 0; QDateTime lastTick = QDateTime::currentDateTimeUtc();
     qint64 seq = call("events", {{"since", 1e12}})["next"].toDouble();            // only events from now on
     bool obstructed = false; int failures = 0, blockRestarts = 0;
     while (true) {
@@ -1603,6 +1635,36 @@ RunResult runTarget(const QJsonObject& t, const QDateTime& endUtc, int depth, bo
         if (probing) { if (!cloudSince.isValid()) cloudSince = now; cloudMinTotal += lastTick.secsTo(now) / 60.0; } else if (!undecided) cloudSince = QDateTime();
         lastTick = now;
         dewWatch(t);
+        // a glow hop (see glowHop): the Moon up, the target judged against the one baseline (no moonless history) and reading moon_glow, or an offsets reference
+        // due again (the Moon climbs: every --glow-ref minutes while it lasts)
+        {
+            const QJsonObject L = s["last"].toObject(); const QString basis = L["glow_basis"].toString();
+            const bool moonUp = L["moon_alt_deg"].toDouble() > 0 && L["moon_illumination"].toDouble() > 0.05;
+            if (g_run.glowRefMin > 0 && moonUp && !probing && ((basis == "single_baseline" && lastV == "moon_glow") || (basis == "offsets" && (lastV == "clear" || lastV == "hazy" || lastV == "moon_glow")))
+                && (!lastGlowRef.isValid() || lastGlowRef.secsTo(now) >= g_run.glowRefMin * 60) && now.secsTo(endUtc) > 600) {
+                lastGlowRef = now;
+                // the target's own sky just now: the median of its last good-or-moonlit frames at this exposure
+                QList<double> tr; const double e = s["exposure"].toDouble(exposure);
+                for (const QJsonValue& v : call("analysis", {{"history", 10}}, 15000)["history"].toArray()) {
+                    const QJsonObject h = v.toObject(); const QString hv = h["verdict"].toString();
+                    if (h["target"].toString() == L["target"].toString(t["key"].toString()) && (hv == "clear" || hv == "hazy" || hv == "moon_glow") && h["sky_rate"].toDouble() > 0) tr << h["sky_rate"].toDouble();
+                }
+                if (tr.isEmpty() && L["sky_rate"].toDouble() > 0) tr << L["sky_rate"].toDouble();
+                std::sort(tr.begin(), tr.end());
+                const double targetRate = tr.isEmpty() ? 0 : tr[tr.size() / 2];
+                call("sequence", {{"action", "stop"}, {"reason", "glow reference"}}); call("stack", {}, 60000);
+                const QJsonObject h = glowHop(t, e, iso);
+                r = slewTo(t, exposure, iso);
+                QJsonObject gr;
+                if (h["ok"].toBool() && targetRate > 0) gr = call("glow_reference", {{"target", t["key"]}, {"files", h["files"]}, {"exposure", e}, {"iso", iso}, {"target_rate", targetRate}}, 60000);
+                runLog("glow_ref", {{"target", t["key"]}, {"ok", gr["ok"].toBool()}, {"frames", h["files"].toArray().size()}, {"exposure", e}, {"target_rate", targetRate},
+                                    {"offset_sky_rate", gr["offset_sky_rate"]}, {"glare_rate", gr["glare_rate"]}, {"stand_in_moonless_rate", gr["stand_in_moonless_rate"]},
+                                    {"error", h["error"].toString().isEmpty() ? gr["error"] : h["error"]}});
+                if (!r["ok"].toBool()) { g_run.current = outer; return backupOrSkip(t, endUtc, depth, "goto failed after a glow reference: " + r["error"].toString()); }
+                if (!startSeq(exposure, iso, endUtc, true)) { const QString cb = recoverCapture("the sequence would not start after a glow reference"); if (!cb.isEmpty()) return captureFailed(cb); }
+                continue;
+            }
+        }
         // a sky reference hop on a target that fills the field (--sky-ref-size, 50 arcmin, the field's short side; 75 until 2026-11-24, when only M44 qualified
         // and the Double Cluster and M81 + M82, 60 arcmin, did not): at the first good frame, then every --sky-ref minutes of the block
         if (g_run.skyRefMin > 0 && t["size_arcmin"].toDouble() >= g_run.skyRefSize && !probing && (lastV == "clear" || lastV == "hazy" || lastV == "moon_glow")
@@ -1706,7 +1768,7 @@ QJsonObject cmdRun(const Parsed& p, const Cmd& c)
     g_run = RunState();
     g_run.o = o; g_run.zone = QTimeZone(o.timeZone.toUtf8()); g_run.darkEnd = parseZ(S["dark_end"].toString());
     g_stopForRain = p.v.contains("stop-for-rain"); g_run.mail = p.v.contains("mail");
-    g_run.maxExposure = num(p, c, "max-exposure"); g_run.iso = int(num(p, c, "iso")); g_run.patienceMin = num(p, c, "cloud-patience"); g_run.giveUpMin = num(p, c, "give-up"); g_run.skyRefMin = num(p, c, "sky-ref"); g_run.skyRefSize = num(p, c, "sky-ref-size");
+    g_run.maxExposure = num(p, c, "max-exposure"); g_run.iso = int(num(p, c, "iso")); g_run.patienceMin = num(p, c, "cloud-patience"); g_run.giveUpMin = num(p, c, "give-up"); g_run.skyRefMin = num(p, c, "sky-ref"); g_run.glowRefMin = num(p, c, "glow-ref"); g_run.skyRefSize = num(p, c, "sky-ref-size");
     g_run.host = p.v.contains("connect") ? str(p, "connect") : call("status", {}, 10000)["host"].toString();
     g_run.logPath = originDataDir() + "/run_" + S["night"].toString().remove('-') + ".jsonl";
     g_run.args = p; g_run.cmd = &c; g_run.night = S["night"].toString(); g_run.plan = S["plan"].toArray();
@@ -3865,7 +3927,7 @@ QJsonObject cmdAutorun(const Parsed& p, const Cmd& c)
     if (runActive()) return idle("a run or track session is in progress (run_state.json)");
     // launch the supervisor, detached, logging to its own file
     QProcess run; run.setProgram(QCoreApplication::applicationFilePath());
-    run.setArguments({"run", "--unattended", "--iso", str(p, "iso", "800"), "--max-exposure", str(p, "max-exposure", "20"), "--not-before", str(p, "start-after", "dusk"), "--sky-ref", str(p, "sky-ref", "0"), "--port", QString::number(g_port)});
+    run.setArguments({"run", "--unattended", "--iso", str(p, "iso", "800"), "--max-exposure", str(p, "max-exposure", "20"), "--not-before", str(p, "start-after", "dusk"), "--sky-ref", str(p, "sky-ref", "0"), "--glow-ref", str(p, "glow-ref", "60"), "--port", QString::number(g_port)});
     if (!p.v.contains("no-mail")) run.setArguments(run.arguments() << "--mail");
     if (p.v.contains("stop-for-rain")) run.setArguments(run.arguments() << "--stop-for-rain");
     if (forecastOverridden) run.setArguments(run.arguments() << "--min-quality" << "0");     // the run plans for itself: it must ignore the forecast too

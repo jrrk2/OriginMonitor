@@ -54,6 +54,11 @@ public:
     /// analysed: the frame already through analyseFrame (the backend does that to stamp FILTDTCT), saving a second pass
     QJsonObject process(const QByteArray& fits, double exposureS, int iso, double raRad, double decRad, const QDateTime& utc, const SkyFrame* analysed = nullptr);
 
+    /// Moon glow reference for a bright target with no moonless history: frames of blank sky 2 deg away (the run's glow hop). Their median sky rate is the sky as it is
+    /// now without the target's own glare; the target's frames just before (targetRate) minus that is the glare, and glare + the dark baseline stands in for the
+    /// target's moonless level until the reference is 90 minutes old. Files are FITS paths taken at this exposure and ISO.
+    QJsonObject setGlowReference(const QString& target, const QStringList& files, double exposureS, int iso, double targetRate, const QDateTime& utc);
+
     /// Evidence from a deliberate twilight survey (frames pointed at the places the night will use): a clear view counts as good, a blocked one as an obstruction.
     void noteSurvey(double az, double alt, bool obstructed, const QDateTime& utc) { noteSkyMap(az, alt, obstructed ? Kind::Obstruction : Kind::Good, utc); }
 
@@ -86,6 +91,9 @@ private:
     // star (the Horsehead by Alnitak, 160 ADU/s against a baseline of about 10) reads far above it with no Moon at all, so moon glow is judged against the target's own sky
     QMap<QString, QList<double>> m_targetDark;
     static constexpr int kTargetDarkMin = 5, kTargetDarkKeep = 15;
+    struct GlowRef { QString key; double own = 0; QDateTime at; };
+    GlowRef m_glowRef;                                        // the latest glow hop's stand-in moonless level, for one target and ISO
+    static constexpr int kGlowRefMaxAgeS = 90 * 60;
     static constexpr double kTargetGlow = 1.0;               // moonlight that doubles the target's own sky; up to that the stack's weighting copes (28 Dec Horsehead: +25-50%, a clean stack)
     QMap<QString, QList<double>> m_darkRecent;                // the last 5 dark-sky rates (exposures of 8 s or more) per ISO, for a baseline that one frame cannot move
     double m_refHfr = 0; int m_refStars = 0;                  // HFR and round-star count of the frame that seeded the current stack (0 when the stack was loaded from disk)

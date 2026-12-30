@@ -614,7 +614,7 @@ QJsonObject ControlServer::handle(const QJsonObject& req)
     if (cmd == "commands" || cmd == "help")
         return QJsonObject{{"ok", true}, {"note", "server commands; the OriginHeadless CLI has a fuller catalogue: OriginHeadless commands"},
                            {"commands", QJsonArray{"ping", "connect", "status", "manual", "auto", "set", "snapshot", "mount_status", "goto", "goto_altaz", "tracking", "slew_rates", "focus_status", "analysis", "events", "target", "stack", "stack_colour",
-                                                   "sky_map", "preview", "monitor", "focuser_status", "focuser_move", "focuser_settings", "focuser_autofocus", "filter", "initialize", "unpark", "solve", "frame_stats", "sky_note", "sequence", "cancel_capture", "reboot", "send", "cache", "quit"}}};
+                                                   "sky_map", "preview", "monitor", "focuser_status", "focuser_move", "focuser_settings", "focuser_autofocus", "filter", "initialize", "unpark", "solve", "frame_stats", "sky_note", "glow_reference", "sequence", "cancel_capture", "reboot", "send", "cache", "quit"}}};
     int ttl = cacheTtlMs(cmd);
     if (cmd == "target" && req.contains("name")) ttl = 0;                       // that form changes the target
     if (!m_cacheOn || ttl == 0) {
@@ -762,6 +762,11 @@ QJsonObject ControlServer::handleUncached(const QJsonObject& req)
     if (cmd == "unpark") return doUnpark(req);
     if (cmd == "solve") { const QJsonObject r = doSolve(req); recordSolve(r); return r; }
     if (cmd == "frame_stats") return doFrameStats(req);
+    if (cmd == "glow_reference") {                    // {"target","files":[...],"exposure","iso","target_rate"}: moon glow reference from the run's 2-degree offset frames
+        QStringList files; for (const QJsonValue& v : req["files"].toArray()) files << v.toString();
+        return m_backend->sky().setGlowReference(req["target"].toString(m_backend->sky().targetName()), files, req["exposure"].toDouble(), req["iso"].toInt(800),
+                                                  req["target_rate"].toDouble(), QDateTime::currentDateTimeUtc());
+    }
     if (cmd == "sky_note") {                          // {"az","alt","obstructed"}: evidence from a twilight survey for the learned obstruction map
         if (!req.contains("az") || !req.contains("alt")) return fail("need 'az' and 'alt'");
         if (req.contains("sky_rate")) {                // {"az","alt","sky_rate","exposure","iso"}: a reading from the run's dark-sky check, for the glare map
