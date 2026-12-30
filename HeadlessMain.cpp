@@ -2080,6 +2080,8 @@ QJsonObject cmdPlanets(const Parsed& p, const Cmd& c)
     const int iso = int(num(p, c, "iso")), frames = std::max(1, int(num(p, c, "frames"))), moonFrames = std::max(0, int(num(p, c, "moon-frames")));
     const double isoScale = 100.0 / iso, black = 4985, full = 65535, aim = black + 0.4 * (full - black);
     QJsonArray shot;
+    // checked before every exposure: the session's own end, and the run's stop, replan and window end (a frame is at most 4 s, so this answers within seconds)
+    auto stopping = [&]() { return QDateTime::currentDateTimeUtc() >= deadline || (g_surveyAbort && g_surveyAbort()); };
     while (!pending.isEmpty()) {
         if (QDateTime::currentDateTimeUtc() >= deadline) { note({{"planets", "out of time; stopping"}}); break; }
         if (g_surveyAbort && g_surveyAbort()) { note({{"planets", "the run needs the telescope; stopping"}}); break; }
@@ -2112,7 +2114,7 @@ QJsonObject cmdPlanets(const Parsed& p, const Cmd& c)
         // find the exposure: the disc at about 40% of full scale, no pixel saturated; a planet that never stands out is behind cloud or a tree
         double e = start.value(n, 0.01) * isoScale, pk = 0, raw = 0, sky = black; int x = 0, y = 0, w = 1, h = 1; bool found = false;
         QJsonArray tries;
-        for (int k = 0; k < 6; ++k) {
+        for (int k = 0; k < 6 && !stopping(); ++k) {
             e = std::clamp(e, 0.001, 4.0);
             const QString f = snap(e, &pk, &raw, &x, &y, &sky, &w, &h);
             if (f.isEmpty()) { tries.append(QJsonObject{{"exposure_s", e}, {"error", "snapshot failed"}}); continue; }
@@ -2121,16 +2123,19 @@ QJsonObject cmdPlanets(const Parsed& p, const Cmd& c)
             if (raw >= 0.95 * full) { if (e <= 0.001) { found = true; break; } e /= 3; continue; }
             if (sig < 400) { e *= 4; continue; }
             found = true;
-            const double next = e * (aim - sky) / std::max(sig, 1.0);
+            // the settled exposure keeps the same 4 s ceiling as the trials: through thin cloud the disc barely clears the sky and the ratio runs away (169 s, 29 Dec)
+            const double next = std::clamp(e * (aim - sky) / std::max(sig, 1.0), 0.001, 4.0);
             if (std::abs(std::log(next / e)) < std::log(1.6)) break;
             e = next;
         }
+        e = std::clamp(e, 0.001, 4.0);
         r["exposure_tries"] = tries;
+        if (stopping()) { r["error"] = "stopped during the exposure search"; shot.append(r); note({{"planets", "stopping"}, {"at", r}}); break; }
         if (!found) { r["error"] = "the planet did not stand out of the sky (cloud, or something in the way)"; shot.append(r); note({{"planets", "not found"}, {"at", r}}); continue; }
         r["exposure_s"] = e; r["iso"] = iso; r["offset_px"] = QJsonArray{x - w / 2, y - h / 2};
         int ok = 0; double sumPk = 0;
         for (int k = 0; k < frames; ++k) {
-            if (g_surveyAbort && k % 5 == 4 && g_surveyAbort()) break;
+            if (stopping()) break;
             double fpk, fraw, fsky; int fx, fy, fw, fh;
             if (!snap(e, &fpk, &fraw, &fx, &fy, &fsky, &fw, &fh).isEmpty()) { ++ok; sumPk += fpk; sky = fsky; }
         }
@@ -2139,7 +2144,7 @@ QJsonObject cmdPlanets(const Parsed& p, const Cmd& c)
             // the moons are stars of mag 5-9 next to an overexposed disc; keep the twilight sky under ~20,000 ADU above black
             const double skyRate = std::max(1.0, (sky - black) / e);
             const double me = std::clamp(std::min(moons[n] * isoScale, 20000 / skyRate), e, 4.0);
-            int mk = 0; for (int k = 0; k < moonFrames; ++k) { double a1, a2, a3; int b1, b2, b3, b4; if (!snap(me, &a1, &a2, &b1, &b2, &a3, &b3, &b4).isEmpty()) ++mk; }
+            int mk = 0; for (int k = 0; k < moonFrames && !stopping(); ++k) { double a1, a2, a3; int b1, b2, b3, b4; if (!snap(me, &a1, &a2, &b1, &b2, &a3, &b3, &b4).isEmpty()) ++mk; }
             r["moon_frames"] = mk; r["moon_exposure_s"] = me;
         }
         r["dir"] = dir;
