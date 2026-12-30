@@ -230,7 +230,8 @@ const QList<Cmd>& commands()
                   {P("name", 's', "moon, mercury, venus, mars, jupiter, saturn, uranus, neptune or pluto"), O("lat", 'd', "site latitude", "52.2054"), O("lon", 'd', "site longitude", "0.1218"), O("timeout", 'i', "seconds", "240")}});
         v.append({"planets", "action", "Shoot the planets now (the run calls it in the twilight windows: see schedule's twilight_planets and run --twilight-planets): for each planet above 20 deg and the horizon profile, in the order the plan gives (the one that leaves first goes first), goto, find the exposure that puts the disc at about 40% of full scale without saturating (ISO 100 by default), take --frames frames for stacking, and for Jupiter and Saturn a few longer frames that show the moons. Frames go to <data dir>/planets/<night>/<planet>/. Needs an aligned mount; refuses the Sun and an unattended run.", "", true, false,
                   [] { QList<Arg> a = {O("names", 's', "planets to shoot, comma-separated (default: --planets, those up now)"), O("frames", 'i', "frames per planet at the disc exposure", "20"), O("iso", 'i', "ISO", "100"),
-                                       O("moon-frames", 'i', "longer frames for the moons of Jupiter and Saturn (0: none)", "3"), O("max-minutes", 'd', "stop starting new planets after this many minutes", "40"), O("dry-run", 'b', "list what would be shot, no motion"),
+                                       O("moon-frames", 'i', "longer frames for the moons of Jupiter and Saturn (0: none)", "3"),
+                                       O("dither", 'i', "re-point at the planet every this many frames (0: never), so the frames fall on different fractions of a pixel and a drizzled stack fills its finer grid (the mount tracks so steadily that 300 Saturn frames sat on the same sub-pixel, 30 Dec 2026; a goto lands within arcminutes, which is offset enough)", "25"), O("max-minutes", 'd', "stop starting new planets after this many minutes", "40"), O("dry-run", 'b', "list what would be shot, no motion"),
                                        O("measure", 's', "only measure this FITS frame as the exposure search does (peak, sky, position); no motion")};
                        return a + plannerArgs(); }()});
         v.append({"track", "action", "Follow an asteroid or comet (its SPK fetched with tools/fetch_spk.py) with a capture sequence: the telescope tracks the stars and is re-pointed by goto whenever the object has drifted --recentre of the field's short side. Logs every frame with the object's predicted position to DATA/track_<name>_<date>.jsonl (check with tools/track_check.py). Slews: refuses before Sun -12 deg, while an unattended run is active, uninitialised, or with the object under --min-alt. --dry-run lists the track and the re-pointings.", "", true, false,
@@ -2292,13 +2293,18 @@ QJsonObject cmdPlanets(const Parsed& p, const Cmd& c)
         if (stopping()) { r["error"] = "stopped during the exposure search"; shot.append(r); note({{"planets", "stopping"}, {"at", r}}); break; }
         if (!found) { r["error"] = "the planet did not stand out of the sky (cloud, or something in the way)"; shot.append(r); note({{"planets", "not found"}, {"at", r}}); continue; }
         r["exposure_s"] = e; r["iso"] = iso; r["offset_px"] = QJsonArray{x - w / 2, y - h / 2};
-        int ok = 0; double sumPk = 0;
+        int ok = 0, dithers = 0; double sumPk = 0; const int ditherEvery = std::max(0, int(num(p, c, "dither")));
         for (int k = 0; k < frames; ++k) {
             if (stopping()) break;
+            if (ditherEvery > 0 && k > 0 && k % ditherEvery == 0) {
+                Astro::BodyView bd; Astro::bodyPosition(n, o.site, QDateTime::currentDateTimeUtc(), &bd);
+                const QJsonObject dg = call("goto", {{"ra_hours", bd.eq.raHours}, {"dec_deg", bd.eq.decDeg}, {"timeout", 120}}, 150000);
+                if (dg["ok"].toBool()) { ++dithers; sleepMs(1500); }                    // let the mount settle; the sharpness ranking drops a shaken frame anyway
+            }
             double fpk, fraw, fsky; int fx, fy, fw, fh;
             if (!snap(e, &fpk, &fraw, &fx, &fy, &fsky, &fw, &fh).isEmpty()) { ++ok; sumPk += fpk; sky = fsky; }
         }
-        r["frames"] = ok; if (ok) r["mean_peak"] = std::round(sumPk / ok);
+        r["frames"] = ok; r["dithers"] = dithers; if (ok) r["mean_peak"] = std::round(sumPk / ok);
         if (moons.contains(n) && moonFrames > 0) {
             // the moons are stars of mag 5-9 next to an overexposed disc; keep the twilight sky under ~20,000 ADU above black
             const double skyRate = std::max(1.0, (sky - black) / e);
