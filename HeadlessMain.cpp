@@ -189,6 +189,12 @@ const QList<Cmd>& commands()
                                        O("mail", 'b', "e-mail a summary of the night when the run ends"),
                                        O("sky-ref", 'd', "minutes between sky reference hops on targets wider than the field (0: none): the same altitude, offset in azimuth either side, frames for the stacker's sky level", "0"),
                                        O("sky-ref-size", 'd', "sky reference hops on targets at least this big, arcmin (the field is 75 x 50)", "50"),
+                                       O("rain-watch", 'o', "on|off: watch the rain radar (see Weather::radarRain) every 5 min of a block: mail a warning when rain over --rain-mm in total, or over --rain-rate mm/h for --rain-heavy minutes, is due within --rain-warn minutes; at --rain-stow minutes stop imaging and point the tube straight up with tracking off (the corrector is sealed; the fans and vents face the ground), and carry on once it has been dry 10 minutes", "on"),
+                                       O("rain-mm", 'd', "rain watch: total over the next 2 hours worth acting on, mm (the dew heater copes with less)", "1"),
+                                       O("rain-rate", 'd', "rain watch: rate that wets the corrector faster than the heater dries it, mm/h", "1"),
+                                       O("rain-heavy", 'd', "rain watch: minutes over --rain-rate worth acting on", "10"),
+                                       O("rain-warn", 'd', "rain watch: mail this many minutes before the rain", "45"),
+                                       O("rain-stow", 'd', "rain watch: stop imaging and point straight up this many minutes before the rain", "10"),
                                        O("glow-ref", 'd', "minutes between glow hops (0: none): with the Moon up, a target with no moonless history whose frames read moon_glow gets one frame 2 deg away in each of 4 directions; their median is the sky without the target's glare, and moon glow is judged against that", "60"),
                                        O("twilight-planets", 'o', "on|off|dusk|dawn shoot the planets (see planets) in the twilight windows: at dusk from the start of the run until the Sun reaches the low end of --planet-sun (the survey follows), at dawn after the last block from the Sun at the low end until the high end (until -9 deg when dawn flats are pending)", "on"),
                                        O("twilight-survey", 'o', "on|off use the wait between the slew guard (Sun -12) and the first block (Sun -18) for the obstruction survey of tonight's places (see survey)", "on"),
@@ -199,6 +205,8 @@ const QList<Cmd>& commands()
                        return a + pa; }()});
         v.append({"allsky-stars", "planning", "Night cloud cover from an IoA all-sky camera frame by catalogue stars: the share of V <= 3.5 stars above 25 deg seen at their predicted pixels (75% or more reads as clear). For checking archived frames (allsky/ in the data directory); does not change the stored fisheye offset.", "", false, false,
                   {P("file", 's', "all-sky JPEG"), O("time", 's', "frame time, ISO UTC (default: from a yyyyMMdd_HHmm file name, plus 30 s)")}});
+        v.append({"radar-rain", "planning", "Rain heading for the site from the RainViewer radar composite: its motion over the last hour, then the newest frame moved over the site (see Weather::radarRain): arrival, total mm and minutes over the heavy rate in the window.", "", false, false,
+                  {O("lat", 'd', "site latitude, deg north", "52.2054"), O("lon", 'd', "site longitude, deg east", "0.1218"), O("ahead", 'i', "minutes ahead", "120"), O("heavy", 'd', "heavy rain rate, mm/h", "1")}});
         v.append({"sky-report", "planning", "Tell the forecast what the sky looks like now: percent of the sky covered by low/mid cloud (0 clear .. 100 overcast). Counts as an observation at the site (heavier than any airport METAR) for 90 minutes and steers the model blend; its influence fades over about 3 hours.", "", false, true,
                   {O("cover", 'd', "cloud cover now, percent")}});
         v.append({"survey", "action", "Twilight obstruction survey: while waiting for darkness, point at a sample of the places the night's plan will use (places the obstruction map has never seen first, then random) (block start, middle, end, backups), take a very short frame at each, and judge whether the view is blocked (trees, roofs) from the sky level and the spread of the frame. Needs an aligned mount and the Sun below --sun-limit. Records evidence in the learned obstruction map, writes survey_<night>.json and a picture per sample.",
@@ -1028,6 +1036,8 @@ struct RunState {
     double skyRefMin = 0;                                   // --sky-ref
     double skyRefSize = 50;                                 // --sky-ref-size
     double glowRefMin = 60;                                 // --glow-ref
+    bool rainWatch = true; double rainMm = 1, rainRate = 1, rainHeavyMin = 10, rainWarnMin = 45, rainStowMin = 10;   // --rain-*
+    QDateTime lastRadar, rainWarnedAt, rainDryAt; QJsonObject radar;           // rainCheck(); rainDryAt: when the last rain event cleared
 };
 RunState g_run;
 
@@ -1111,6 +1121,50 @@ bool rainSoon(int aheadMin = 60)
     for (const Weather::Hour& h : hrs)
         if (h.utc >= now.addSecs(-1800) && h.utc <= now.addSecs(aheadMin * 60) && (h.precipProb >= 60 || h.precip >= 0.2)) return true;
     return false;
+}
+
+// The rain radar (--rain-watch), at most every 5 minutes: the latest Weather::radarRain, and whether its rain is worth acting on (over --rain-mm in the next
+// 2 hours, or --rain-heavy minutes over --rain-rate: under that the dew heater dries the corrector, about 0.35 mm/h at full power). Mails one warning per rain
+// event when it is due within --rain-warn minutes; a new event needs an hour without one. Parking would not help (it leaves the corrector facing the rain):
+// the warning is so the rig can be covered or brought in.
+void mailAlert(const QString& subject, const QString& body);
+struct RainCall { bool ok = false, act = false; int eta = -1; QJsonObject r; };
+RainCall rainCheck(bool force = false)
+{
+    RainCall c;
+    if (!g_run.rainWatch) return c;
+    const QDateTime now = QDateTime::currentDateTimeUtc();
+    if (force || !g_run.lastRadar.isValid() || g_run.lastRadar.secsTo(now) >= 300) {
+        g_run.lastRadar = now;
+        const QJsonObject r = Weather::radarRain(g_run.o.site.latDeg, g_run.o.site.lonDeg, 120, g_run.rainRate);
+        if (r["ok"].toBool() || !g_run.radar["ok"].toBool()) g_run.radar = r;        // a failed fetch keeps the last good reading (it ages out below)
+        if (r["ok"].toBool() && r["eta_min"].toInt() >= 0) runLog("radar", r);
+        if (!r["ok"].toBool()) runLog("radar_unavailable", {{"error", r["error"]}});
+    }
+    c.r = g_run.radar;
+    const QDateTime ft = QDateTime::fromString(c.r["frame_time"].toString(), Qt::ISODate);
+    c.ok = c.r["ok"].toBool() && ft.isValid() && ft.secsTo(now) < 40 * 60;
+    if (!c.ok) return c;
+    // the reading is for the frame's time: minutes from now
+    c.eta = c.r["eta_min"].toInt() < 0 ? -1 : std::max(0, int(c.r["eta_min"].toInt() - ft.secsTo(now) / 60));
+    c.act = c.eta >= 0 && (c.r["total_mm"].toDouble() >= g_run.rainMm || c.r["heavy_min"].toDouble() >= g_run.rainHeavyMin);
+    if (!c.act) { if (g_run.rainWarnedAt.isValid() && !g_run.rainDryAt.isValid()) g_run.rainDryAt = now; return c; }
+    g_run.rainDryAt = QDateTime();
+    const bool newEvent = !g_run.rainWarnedAt.isValid() || (g_run.rainDryAt.isValid() && g_run.rainDryAt.secsTo(now) >= 3600);
+    if (c.eta <= g_run.rainWarnMin && (newEvent || !g_run.rainWarnedAt.isValid())) {
+        g_run.rainWarnedAt = now;
+        const QDateTime at = now.addSecs(c.eta * 60);
+        runLog("rain_warning", {{"eta_min", c.eta}, {"radar", c.r}});
+        if (g_run.mail)
+            mailAlert(QString("rain due about %1 UTC").arg(at.toString("HH:mm")),
+                      QString("The rain radar (frame %1 UTC) has rain heading for the site at %2 km/h, arriving in about %3 minutes (%4 UTC): about %5 mm over the next 2 hours, "
+                              "peaking at %6 mm/h, %7 minutes over %8 mm/h.\n\nParking would not keep it dry. Cover the telescope or bring it in. "
+                              "%9 minutes before the rain the run stops imaging and points the tube straight up with tracking off (the corrector is sealed; the fans and vents face the ground), "
+                              "and carries on once it has been dry for 10 minutes.")
+                          .arg(ft.toString("HH:mm")).arg(c.r["speed_kmh"].toDouble(), 0, 'f', 0).arg(c.eta).arg(at.toString("HH:mm")).arg(c.r["total_mm"].toDouble(), 0, 'f', 1)
+                          .arg(c.r["peak_mmh"].toDouble(), 0, 'f', 1).arg(c.r["heavy_min"].toDouble(), 0, 'f', 0).arg(g_run.rainRate, 0, 'f', 1).arg(g_run.rainStowMin, 0, 'f', 0));
+    }
+    return c;
 }
 
 // The exposure for a block: --max-exposure is the ceiling for the faintest targets, scaled down to 40% of it for bright ones (faintness 0, e.g. M1, M27, M45: 8 s of a 20 s ceiling) because
@@ -1635,6 +1689,40 @@ RunResult runTarget(const QJsonObject& t, const QDateTime& endUtc, int depth, bo
         if (probing) { if (!cloudSince.isValid()) cloudSince = now; cloudMinTotal += lastTick.secsTo(now) / 60.0; } else if (!undecided) cloudSince = QDateTime();
         lastTick = now;
         dewWatch(t);
+        // rain on the radar worth acting on, --rain-stow minutes away or less: stop imaging, tube straight up (88 deg; the alt-az mount cannot track through the
+        // zenith, so tracking off), and wait until the radar has been dry for 10 minutes; then back to the target
+        if (const RainCall rc = rainCheck(); rc.act && rc.eta <= g_run.rainStowMin) {
+            call("sequence", {{"action", "stop"}, {"reason", "rain"}}); call("stack", {}, 60000);
+            const QJsonObject m = call("mount_status", {}, 15000)["mount"].toObject();
+            const double az = m.isEmpty() ? 180.0 : m["Azm"].toDouble() * 180 / M_PI;
+            const QJsonObject g = call("goto_altaz", {{"alt_deg", 88}, {"az_deg", az}, {"wait", true}, {"timeout", 120}}, 150000);
+            const QJsonObject tr = call("tracking", {{"enabled", false}}, 15000);
+            runLog("rain_stow", {{"target", t["key"]}, {"eta_min", rc.eta}, {"total_mm", rc.r["total_mm"]}, {"heavy_min", rc.r["heavy_min"]}, {"goto_ok", g["ok"]}, {"goto_error", g["error"]},
+                                 {"tracking_off", tr["ok"]}});
+            g_run.current["rain"] = "tube up for the rain"; writeRunState("rain");
+            QDateTime dry; RunResult out = RunResult::Done; bool resume = false;
+            while (true) {
+                sleepMs(30000);
+                const QDateTime n2 = QDateTime::currentDateTimeUtc();
+                Control k;
+                if (takeControl(&k)) {
+                    if (k.action == "stop") { g_run.stop = true; out = RunResult::Stopped; break; }
+                    if (k.action == "replan") { g_run.replan = true; break; }
+                }
+                if (n2 >= endUtc || n2 >= g_run.darkEnd) break;
+                const RainCall w = rainCheck();
+                const bool wetSoon = !w.ok || (w.eta >= 0 && w.eta <= 15) || w.r["rain_now_mmh"].toDouble() > 0;     // no radar: stay up
+                if (wetSoon) dry = QDateTime(); else if (!dry.isValid()) dry = n2;
+                if (dry.isValid() && dry.secsTo(n2) >= 600) { resume = true; break; }
+            }
+            g_run.current.remove("rain"); writeRunState();
+            runLog("rain_stow_end", {{"target", t["key"]}, {"resume", resume}, {"why", resume ? QString("dry for 10 minutes") : g_run.stop ? QString("stop") : g_run.replan ? QString("replan") : QString("block end")}});
+            if (!resume) { g_run.current = outer; return out; }
+            r = slewTo(t, exposure, iso);
+            if (!r["ok"].toBool()) { g_run.current = outer; return backupOrSkip(t, endUtc, depth, "goto failed after the rain: " + r["error"].toString()); }
+            if (!startSeq(exposure, iso, endUtc, true)) { const QString cb = recoverCapture("the sequence would not start after the rain"); if (!cb.isEmpty()) return captureFailed(cb); }
+            continue;
+        }
         // a glow hop (see glowHop): the Moon up, the target judged against the one baseline (no moonless history) and reading moon_glow, or an offsets reference
         // due again (the Moon climbs: every --glow-ref minutes while it lasts)
         {
@@ -1768,7 +1856,8 @@ QJsonObject cmdRun(const Parsed& p, const Cmd& c)
     g_run = RunState();
     g_run.o = o; g_run.zone = QTimeZone(o.timeZone.toUtf8()); g_run.darkEnd = parseZ(S["dark_end"].toString());
     g_stopForRain = p.v.contains("stop-for-rain"); g_run.mail = p.v.contains("mail");
-    g_run.maxExposure = num(p, c, "max-exposure"); g_run.iso = int(num(p, c, "iso")); g_run.patienceMin = num(p, c, "cloud-patience"); g_run.giveUpMin = num(p, c, "give-up"); g_run.skyRefMin = num(p, c, "sky-ref"); g_run.glowRefMin = num(p, c, "glow-ref"); g_run.skyRefSize = num(p, c, "sky-ref-size");
+    g_run.maxExposure = num(p, c, "max-exposure"); g_run.iso = int(num(p, c, "iso")); g_run.patienceMin = num(p, c, "cloud-patience"); g_run.giveUpMin = num(p, c, "give-up"); g_run.skyRefMin = num(p, c, "sky-ref"); g_run.glowRefMin = num(p, c, "glow-ref"); g_run.rainWatch = str(p, "rain-watch", "on") != "off"; g_run.rainMm = num(p, c, "rain-mm"); g_run.rainRate = num(p, c, "rain-rate");
+    g_run.rainHeavyMin = num(p, c, "rain-heavy"); g_run.rainWarnMin = num(p, c, "rain-warn"); g_run.rainStowMin = num(p, c, "rain-stow"); g_run.skyRefSize = num(p, c, "sky-ref-size");
     g_run.host = p.v.contains("connect") ? str(p, "connect") : call("status", {}, 10000)["host"].toString();
     g_run.logPath = originDataDir() + "/run_" + S["night"].toString().remove('-') + ".jsonl";
     g_run.args = p; g_run.cmd = &c; g_run.night = S["night"].toString(); g_run.plan = S["plan"].toArray();
@@ -4061,6 +4150,7 @@ int main(int argc, char* argv[])
     else if (cmd->name == "flats") out = cmdFlats(p, *cmd);
     else if (cmd->name == "flat-analyze") out = cmdFlatAnalyze(p, *cmd);
     else if (cmd->name == "forecast-accuracy") out = forecastAccuracy();
+    else if (cmd->name == "radar-rain") out = Weather::radarRain(num(p, *cmd, "lat"), num(p, *cmd, "lon"), int(num(p, *cmd, "ahead")), num(p, *cmd, "heavy"));
     else if (cmd->name == "allsky-stars") {
         const QString file = str(p, "file", ""); QFile f(file);
         QDateTime t = QDateTime::fromString(str(p, "time", ""), Qt::ISODate);

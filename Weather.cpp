@@ -8,6 +8,7 @@
 #include <QNetworkReply>
 #include <QNetworkRequest>
 #include <QTimeZone>
+#include <QHash>
 #include <QTimer>
 #include <QUrl>
 #include <QUrlQuery>
@@ -604,3 +605,137 @@ const Hour* at(const QVector<Hour>& hours, const QDateTime& utc)
 namespace Weather {
 QJsonObject allSkyNow(const QString& cacheDir, double sunAlt) { double c = 0; QDateTime t; return allSkyCover(cacheDir, &c, &t, sunAlt); }
 }
+
+// --- rain radar (RainViewer) ----------------------------------------------------------------------------------------------------------------------------------
+namespace {
+// an 8-bit RGB or RGBA, non-interlaced PNG (what the radar tiles are) to RGBA; Qt's gui module is not in this build
+bool decodePngRgba(const QByteArray& d, int* w, int* h, std::vector<unsigned char>* out)
+{
+    if (d.size() < 33 || !d.startsWith("\x89PNG\r\n\x1a\n")) return false;
+    auto be32 = [&](int i) { return (quint32(uchar(d[i])) << 24) | (quint32(uchar(d[i + 1])) << 16) | (quint32(uchar(d[i + 2])) << 8) | quint32(uchar(d[i + 3])); };
+    int W = 0, H = 0, ctype = -1; QByteArray z;
+    for (int i = 8; i + 12 <= d.size();) {
+        const int n = int(be32(i)); const QByteArray t = d.mid(i + 4, 4);
+        if (n < 0 || i + 12 + n > d.size()) return false;
+        if (t == "IHDR") { W = int(be32(i + 8)); H = int(be32(i + 12)); if (uchar(d[i + 16]) != 8 || uchar(d[i + 20]) != 0) return false; ctype = uchar(d[i + 17]); if (uchar(d[i + 19]) != 0) return false; }
+        else if (t == "IDAT") z += d.mid(i + 8, n);
+        else if (t == "IEND") break;
+        i += 12 + n;
+    }
+    const int bpp = ctype == 6 ? 4 : ctype == 2 ? 3 : 0;
+    if (!bpp || W <= 0 || H <= 0 || W > 4096 || H > 4096) return false;
+    const quint32 len = quint32(H) * (1 + quint32(W) * bpp);
+    QByteArray pre(4, 0); pre[0] = char(len >> 24); pre[1] = char(len >> 16); pre[2] = char(len >> 8); pre[3] = char(len);
+    const QByteArray raw = qUncompress(pre + z);
+    if (quint32(raw.size()) != len) return false;
+    const int stride = W * bpp; std::vector<unsigned char> img(size_t(H) * stride), prev(stride, 0);
+    for (int y = 0; y < H; ++y) {
+        const uchar f = uchar(raw[y * (stride + 1)]); const uchar* src = reinterpret_cast<const uchar*>(raw.constData()) + y * (stride + 1) + 1;
+        unsigned char* row = img.data() + size_t(y) * stride;
+        for (int x = 0; x < stride; ++x) {
+            const int a = x >= bpp ? row[x - bpp] : 0, b = prev[x], c = x >= bpp ? prev[x - bpp] : 0;
+            int v = src[x];
+            switch (f) {
+            case 0: break;
+            case 1: v += a; break;
+            case 2: v += b; break;
+            case 3: v += (a + b) / 2; break;
+            case 4: { const int p = a + b - c, pa = std::abs(p - a), pb = std::abs(p - b), pc = std::abs(p - c); v += pa <= pb && pa <= pc ? a : pb <= pc ? b : c; break; }
+            default: return false;
+            }
+            row[x] = uchar(v);
+        }
+        std::copy(row, row + stride, prev.begin());
+    }
+    out->resize(size_t(W) * H * 4);
+    for (size_t i = 0; i < size_t(W) * H; ++i) for (int k = 0; k < 4; ++k) (*out)[i * 4 + k] = k < bpp ? img[i * bpp + k] : 255;
+    *w = W; *h = H; return true;
+}
+// RainViewer's Universal Blue colours for rain, dBZ -10..95 (www.rainviewer.com/files/rainviewer_api_colors_table.csv)
+struct UbColour { int dbz, r, g, b; };
+const UbColour kUb[] = {{-10,0x63,0x61,0x59}, {-9,0x66,0x63,0x5a}, {-8,0x69,0x66,0x5c}, {-7,0x6c,0x68,0x5d}, {-6,0x6f,0x6b,0x5f}, {-5,0x72,0x6e,0x61}, {-4,0x75,0x70,0x62}, {-3,0x78,0x73,0x64}, {-2,0x7c,0x75,0x65}, {-1,0x7f,0x78,0x67}, {0,0x82,0x7b,0x69}, {1,0x85,0x7d,0x6a}, {2,0x88,0x80,0x6c}, {3,0x8b,0x82,0x6d}, {4,0x8e,0x85,0x6f}, {5,0x92,0x88,0x71}, {6,0x9e,0x93,0x75}, {7,0xaa,0x9e,0x79}, {8,0xb6,0xa9,0x7e}, {9,0xc2,0xb4,0x82}, {10,0xce,0xc0,0x87}, {11,0xd2,0xc4,0x8b}, {12,0xd6,0xc8,0x8f}, {13,0xda,0xcc,0x93}, {14,0xde,0xd0,0x97}, {15,0x88,0xdd,0xee}, {16,0x6c,0xd1,0xeb}, {17,0x51,0xc5,0xe8}, {18,0x36,0xba,0xe5}, {19,0x1b,0xae,0xe2}, {20,0x00,0xa3,0xe0}, {21,0x00,0x9a,0xd5}, {22,0x00,0x91,0xca}, {23,0x00,0x88,0xbf}, {24,0x00,0x7f,0xb4}, {25,0x00,0x77,0xaa}, {26,0x00,0x70,0xa3}, {27,0x00,0x69,0x9c}, {28,0x00,0x62,0x95}, {29,0x00,0x5b,0x8e}, {30,0x00,0x55,0x88}, {31,0x00,0x51,0x80}, {32,0x00,0x4e,0x78}, {33,0x00,0x4a,0x70}, {34,0x00,0x47,0x68}, {35,0xff,0xee,0x00}, {36,0xff,0xe0,0x00}, {37,0xff,0xd2,0x00}, {38,0xff,0xc5,0x00}, {39,0xff,0xb7,0x00}, {40,0xff,0xaa,0x00}, {41,0xff,0x9f,0x00}, {42,0xff,0x95,0x00}, {43,0xff,0x8b,0x00}, {44,0xff,0x81,0x00}, {45,0xff,0x44,0x00}, {46,0xf2,0x36,0x00}, {47,0xe6,0x28,0x00}, {48,0xd9,0x1b,0x00}, {49,0xcd,0x0d,0x00}, {50,0xc1,0x00,0x00}, {51,0xa8,0x00,0x00}, {52,0x8f,0x00,0x00}, {53,0x76,0x00,0x00}, {54,0x5d,0x00,0x00}, {55,0xff,0xaa,0xff}, {56,0xff,0x9f,0xff}, {57,0xff,0x95,0xff}, {58,0xff,0x8b,0xff}, {59,0xff,0x81,0xff}, {60,0xff,0x77,0xff}, {61,0xff,0x6c,0xff}, {62,0xff,0x62,0xff}, {63,0xff,0x58,0xff}, {64,0xff,0x4e,0xff}, {65,0xff,0xff,0xff}, {66,0xff,0xff,0xff}, {67,0xff,0xff,0xff}, {68,0xff,0xff,0xff}, {69,0xff,0xff,0xff}, {70,0xff,0xff,0xff}, {71,0xff,0xff,0xff}, {72,0xff,0xff,0xff}, {73,0xff,0xff,0xff}, {74,0xff,0xff,0xff}, {75,0x00,0xff,0x00}, {76,0x00,0xff,0x00}, {77,0x00,0xff,0x00}, {78,0x00,0xff,0x00}, {79,0x00,0xff,0x00}, {80,0x00,0xff,0x00}, {81,0x00,0xff,0x00}, {82,0x00,0xff,0x00}, {83,0x00,0xff,0x00}, {84,0x00,0xff,0x00}, {85,0x00,0xff,0x00}, {86,0x00,0xff,0x00}, {87,0x00,0xff,0x00}, {88,0x00,0xff,0x00}, {89,0x00,0xff,0x00}, {90,0x00,0xff,0x00}, {91,0x00,0xff,0x00}, {92,0x00,0xff,0x00}, {93,0x00,0xff,0x00}, {94,0x00,0xff,0x00}, {95,0x00,0xff,0x00}};
+// rain rate (mm/h) of one radar pixel: the nearest table colour, then Marshall-Palmer; 0 for no echo, under 15 dBZ (0.3 mm/h), or a colour far from the table.
+// Weak echo of 10-20 dBZ covers about a third of the area (drizzle, virga, clutter; 30 Dec 2026) and barely moves: it would inflate totals and pin the motion at zero.
+double ubRate(const unsigned char* p)
+{
+    if (p[3] < 128) return 0;
+    int best = 1 << 30, dbz = -99;
+    for (const UbColour& c : kUb) { const int d = (p[0] - c.r) * (p[0] - c.r) + (p[1] - c.g) * (p[1] - c.g) + (p[2] - c.b) * (p[2] - c.b); if (d < best) { best = d; dbz = c.dbz; } }
+    if (best > 300 || dbz < 15) return 0;
+    return std::pow(std::pow(10.0, dbz / 10.0) / 200.0, 1 / 1.6);
+}
+struct RainGrid { int w = 0, h = 0; std::vector<float> r; qint64 time = 0; };
+}   // namespace
+
+namespace Weather {
+QJsonObject radarRain(double lat, double lon, int aheadMin, double heavyMmh)
+{
+    static QHash<QString, RainGrid> cache;                                       // decoded frames by radar path (a published frame never changes)
+    const int z = 7, n = 1 << z;
+    const double la = lat * M_PI / 180;
+    const double X = (lon + 180.0) / 360.0 * n * 256, Y = (1 - std::log(std::tan(la) + 1 / std::cos(la)) / M_PI) / 2 * n * 256;
+    const int tx0 = int(X / 256) - 1, ty0 = int(Y / 256) - 1;                     // 3 x 3 tiles, the site's in the middle
+    const double sx = X - tx0 * 256, sy = Y - ty0 * 256;                          // the site in the grid
+    const double kmPx = 156543.03392 * std::cos(la) / n / 1000.0;
+    QString err; QUrl lu("https://api.rainviewer.com/public/weather-maps.json");
+    const QJsonObject list = QJsonDocument::fromJson(httpGet(lu, &err)).object();
+    const QJsonArray past = list["radar"].toObject()["past"].toArray();
+    if (!err.isEmpty() || past.size() < 4) return {{"ok", false}, {"error", err.isEmpty() ? QString("no radar frames") : "radar list: " + err}};
+    auto grid = [&](const QJsonObject& f, QString* why) -> RainGrid {
+        const QString path = list["host"].toString() + f["path"].toString();
+        if (cache.contains(path)) return cache[path];
+        RainGrid g; g.w = g.h = 768; g.r.assign(size_t(768) * 768, 0.f); g.time = qint64(f["time"].toDouble());
+        for (int j = 0; j < 3; ++j) for (int i = 0; i < 3; ++i) {
+            QString e; const QByteArray png = httpGet(QUrl(QString("%1/256/%2/%3/%4/2/0_0.png").arg(path).arg(z).arg(tx0 + i).arg(ty0 + j)), &e);
+            int w = 0, h = 0; std::vector<unsigned char> px;
+            if (!e.isEmpty() || !decodePngRgba(png, &w, &h, &px) || w != 256 || h != 256) { *why = e.isEmpty() ? QString("radar tile unreadable") : "radar tile: " + e; return RainGrid(); }
+            for (int y = 0; y < 256; ++y) for (int x = 0; x < 256; ++x) g.r[size_t(j * 256 + y) * 768 + i * 256 + x] = float(ubRate(&px[(size_t(y) * 256 + x) * 4]));
+        }
+        if (cache.size() > 8) cache.clear();
+        cache[path] = g; return g;
+    };
+    QString why;
+    const RainGrid now = grid(past.last().toObject(), &why); if (now.r.empty()) return {{"ok", false}, {"error", why}};
+    const RainGrid then = grid(past.at(past.size() - 7 >= 0 ? past.size() - 7 : 0).toObject(), &why); if (then.r.empty()) return {{"ok", false}, {"error", why}};
+    const double dtMin = (now.time - then.time) / 60.0;
+    // motion: the shift of the earlier frame's rain of 20 dBZ or more (0.65 mm/h: the weak, near-stationary echo left out) that best matches the newest,
+    // on a 4 x 4 pixel (3 km) grid, up to 100 km/h
+    const int B = 4, gw = 768 / B; std::vector<float> a(size_t(gw) * gw, 0.f), b(a);
+    for (int y = 0; y < 768; ++y) for (int x = 0; x < 768; ++x) { a[size_t(y / B) * gw + x / B] += then.r[size_t(y) * 768 + x] > 0.6f; b[size_t(y / B) * gw + x / B] += now.r[size_t(y) * 768 + x] > 0.6f; }
+    const int maxS = int(std::ceil(100.0 * dtMin / 60.0 / (kmPx * B)));
+    { double ma = 0, mb = 0; for (size_t i = 0; i < a.size(); ++i) { ma += a[i]; mb += b[i]; } ma /= a.size(); mb /= b.size();   // without the means a small shift wins on overlap alone
+      for (size_t i = 0; i < a.size(); ++i) { a[i] -= float(ma); b[i] -= float(mb); } }
+    double bestC = -1e300; int bdx = 0, bdy = 0; double wet = 0; for (size_t y = 0; y < 768 * 768; ++y) wet += now.r[y] > 0.6f;
+    if (wet < 50) return {{"ok", true}, {"frame_time", QDateTime::fromSecsSinceEpoch(now.time, QTimeZone::UTC).toString(Qt::ISODate)}, {"eta_min", -1}, {"total_mm", 0}, {"peak_mmh", 0},
+                          {"heavy_min", 0}, {"rain_now_mmh", 0}, {"clear_after_min", -1}, {"note", "almost no rain within about 190 km"}};
+    for (int dy = -maxS; dy <= maxS; ++dy) for (int dx = -maxS; dx <= maxS; ++dx) {
+        double c = 0;
+        for (int y = std::max(0, dy); y < std::min(gw, gw + dy); ++y) { const float* pa = &a[size_t(y - dy) * gw]; const float* pb = &b[size_t(y) * gw]; for (int x = std::max(0, dx); x < std::min(gw, gw + dx); ++x) c += pa[x - dx] * pb[x]; }
+        if (c > bestC) { bestC = c; bdx = dx; bdy = dy; }
+    }
+    const double vx = bdx * B * kmPx / dtMin, vy = bdy * B * kmPx / dtMin;            // km a minute, image x east, y south
+    const double speed = std::hypot(vx, vy) * 60, towards = std::fmod(std::atan2(vx, -vy) * 180 / M_PI + 360, 360);
+    // the newest frame moved over the site: at t minutes ahead the site sees what is now at site - v t; on the track and 4 km either side
+    const double ux = speed > 1 ? vx / std::hypot(vx, vy) : 0, uy = speed > 1 ? vy / std::hypot(vx, vy) : 0;
+    QJsonObject worst; double worstScore = -1;
+    for (const double off : {-4.0, 0.0, 4.0}) {
+        double total = 0, peak = 0, heavy = 0; int eta = -1, lastWet = -1;
+        for (int t = 0; t <= aheadMin; ++t) {
+            const double px = sx - vx * t / kmPx - uy * off / kmPx, py = sy - vy * t / kmPx + ux * off / kmPx;
+            if (px < 0 || py < 0 || px >= 768 || py >= 768) break;
+            const double r = now.r[size_t(py) * 768 + size_t(px)];
+            total += r / 60.0; peak = std::max(peak, r); if (r > heavyMmh) heavy += 1;
+            if (r > 0) { if (eta < 0) eta = t; lastWet = t; }
+        }
+        const double score = total + heavy * 0.1;
+        if (score > worstScore) { worstScore = score; worst = QJsonObject{{"eta_min", eta}, {"total_mm", std::round(total * 100) / 100}, {"peak_mmh", std::round(peak * 10) / 10},
+                                                                       {"heavy_min", heavy}, {"clear_after_min", lastWet < 0 ? -1 : lastWet + 1}, {"track_offset_km", off}}; }
+    }
+    QJsonObject out = worst;
+    out["ok"] = true; out["frame_time"] = QDateTime::fromSecsSinceEpoch(now.time, QTimeZone::UTC).toString(Qt::ISODate);
+    out["speed_kmh"] = std::round(speed); out["towards_deg"] = std::round(towards); out["motion_minutes"] = dtMin;
+    out["rain_now_mmh"] = std::round(now.r[size_t(sy) * 768 + size_t(sx)] * 10) / 10; out["ahead_min"] = aheadMin;
+    out["age_min"] = std::round(QDateTime::fromSecsSinceEpoch(now.time, QTimeZone::UTC).secsTo(QDateTime::currentDateTimeUtc()) / 60.0);
+    return out;
+}
+}   // namespace Weather

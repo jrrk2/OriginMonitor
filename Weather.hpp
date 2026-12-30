@@ -83,4 +83,12 @@ QJsonObject allSkyStars(const QByteArray& jpeg, const QDateTime& utc, const QStr
 /// say where on the sky it is clear. ok=false when stale, in deep twilight, or unreadable.
 QJsonObject allSkyNow(const QString& cacheDir, double sunAlt);
 
+/// Rain heading for the site, from the RainViewer radar composite (the newest 10-minute frame and the one about 60 minutes before, zoom 7, ~0.75 km a pixel,
+/// 3 x 3 tiles: about 190 km clear of the site every way). The colours are turned back into dBZ (RainViewer's published table for its Universal Blue scheme) and
+/// rain rates (Marshall-Palmer, Z = 200 R^1.6; under 15 dBZ is no rain); the motion is the shift that best matches the two frames' rain; the newest frame is then
+/// moved over the site along that motion for the next aheadMin minutes, on the track and 4 km either side (the worst of the three is reported).
+/// Returns ok, frame_time, speed_kmh, towards_deg (where the rain is going), eta_min (first rain of 15 dBZ, 0.3 mm/h, or more; -1 none), total_mm, peak_mmh, heavy_min (minutes
+/// over heavyMmh), rain_now_mmh, clear_after_min (when the last rain of the window has passed; -1 none). Frames are cached; a call fetches at most the new tiles.
+QJsonObject radarRain(double lat, double lon, int aheadMin = 120, double heavyMmh = 1.0);
+
 }   // namespace Weather
