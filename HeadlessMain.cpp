@@ -81,7 +81,7 @@ QList<Arg> plannerArgs()
             O("novelty", 'o', "on|off prefer new and under-covered targets: less stacked exposure in <data dir>/stacks than its surface brightness needs (15 min for clusters up to 60 min for the faintest nebulae; sessions added up, copies left out) gains +4, more than that loses priority if imaged recently (-4 within 30 days, -5 within 3)", "on"),
             O("weather", 'o', "on|off drop hours the Open-Meteo forecast calls cloudy, wet or foggy (cached 1 h in the data dir; ignored if the request fails)", "on"),
             O("min-quality", 'd', "forecast quality 0..1 below which an hour is unobservable", "0.5"),
-            O("planets", 's', "planets for the twilight windows, comma-separated, or none", "mercury,venus,mars,jupiter,saturn"),
+            O("planets", 's', "planets for the twilight windows, comma-separated, or none", "mercury,venus,mars,jupiter,saturn,moon"),
             O("planet-sun", 's', "the twilight window for planets: Sun altitude HIGH,LOW, deg (nautical twilight)", "-6,-12")};
 }
 
@@ -231,7 +231,7 @@ const QList<Cmd>& commands()
         v.append({"planets", "action", "Shoot the planets now (the run calls it in the twilight windows: see schedule's twilight_planets and run --twilight-planets): for each planet above 20 deg and the horizon profile, in the order the plan gives (the one that leaves first goes first), goto, find the exposure that puts the disc at about 40% of full scale without saturating (ISO 100 by default), take --frames frames for stacking, and for Jupiter and Saturn a few longer frames that show the moons. Frames go to <data dir>/planets/<night>/<planet>/. Needs an aligned mount; refuses the Sun and an unattended run.", "", true, false,
                   [] { QList<Arg> a = {O("names", 's', "planets to shoot, comma-separated (default: --planets, those up now)"), O("frames", 'i', "frames per planet at the disc exposure", "20"), O("iso", 'i', "ISO", "100"),
                                        O("moon-frames", 'i', "longer frames for the moons of Jupiter and Saturn (0: none)", "3"),
-                                       O("dither", 'i', "re-point at the planet every this many frames (0: never), so the frames fall on different fractions of a pixel and a drizzled stack fills its finer grid (the mount tracks so steadily that 300 Saturn frames sat on the same sub-pixel, 30 Dec 2026; a goto lands within arcminutes, which is offset enough)", "25"), O("max-minutes", 'd', "stop starting new planets after this many minutes", "40"), O("dry-run", 'b', "list what would be shot, no motion"),
+                                       O("dither", 'i', "re-point at the planet every this many frames (0: never), so the frames fall on different fractions of a pixel and a drizzled stack fills its finer grid (the mount tracks so steadily that 300 Saturn frames sat on the same sub-pixel, 30 Dec 2026; a goto lands within arcminutes, which is offset enough)", "10"), O("max-minutes", 'd', "stop starting new planets after this many minutes", "40"), O("dry-run", 'b', "list what would be shot, no motion"),
                                        O("measure", 's', "only measure this FITS frame as the exposure search does (peak, sky, position); no motion")};
                        return a + plannerArgs(); }()});
         v.append({"track", "action", "Follow an asteroid or comet (its SPK fetched with tools/fetch_spk.py) with a capture sequence: the telescope tracks the stars and is re-pointed by goto whenever the object has drifted --recentre of the field's short side. Logs every frame with the object's predicted position to DATA/track_<name>_<date>.jsonl (check with tools/track_check.py). Slews: refuses before Sun -12 deg, while an unattended run is active, uninitialised, or with the object under --min-alt. --dry-run lists the track and the re-pointings.", "", true, false,
@@ -485,7 +485,7 @@ Planner::Options plannerOptions(const Parsed& p, const Cmd& c)
     // the learned obstruction and glare bins are always used by the unattended commands (run, autorun, survey); for the others they are opt-in
     if (p.v.contains("sky-map") || c.name == "run" || c.name == "autorun" || c.name == "survey") o.skyMapFile = originDataDir() + "/sky_map.json";
     o.minAlt = num(p, c, "min-alt"); o.sunAlt = num(p, c, "sun-alt"); o.moonSep = num(p, c, "moon-sep");
-    { const QString pl = str(p, "planets", "mercury,venus,mars,jupiter,saturn").toLower(); o.planets = pl == "none" ? QStringList() : pl.split(',', Qt::SkipEmptyParts);
+    { const QString pl = str(p, "planets", "mercury,venus,mars,jupiter,saturn,moon").toLower(); o.planets = pl == "none" ? QStringList() : pl.split(',', Qt::SkipEmptyParts);
       for (QString& x : o.planets) x = x.trimmed();
       const QStringList ps = str(p, "planet-sun", "-6,-12").split(','); if (ps.size() == 2) { o.planetSunHigh = ps[0].toDouble(); o.planetSunLow = ps[1].toDouble(); } }
     o.minBlockMin = num(p, c, "min-block"); o.maxBlockMin = num(p, c, "max-block"); o.clusterBlockMin = num(p, c, "cluster-block"); o.stepMin = num(p, c, "step"); o.top = int(num(p, c, "top"));
