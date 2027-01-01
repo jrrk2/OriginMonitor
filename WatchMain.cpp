@@ -295,7 +295,8 @@ public:
         {   // the pages are only shown while the telescope reports that it is on the charger (a battery night ended at 23:18 on 2026-10-16): CHARGING, or full
             const bool fresh = m_chargerAtMs && QDateTime::currentMSecsSinceEpoch() - m_chargerAtMs < 60000;
             const QString c = m_charger.toUpper();
-            const bool onCharger = fresh && !c.contains("DISCHARG") && (c.contains("CHARG") || c.contains("FULL"));
+            // FAULT: the charger gave up on the battery but the telescope is still on external power (the battery holds its voltage, 2026-11-12 and 2027-01-01)
+            const bool onCharger = fresh && !c.contains("DISCHARG") && (c.contains("CHARG") || c.contains("FULL") || c.contains("FAULT"));
             if (path == "/gate/dismiss") { m_gateDismissed = true; r.status = 303; r.type = "text/plain"; r.body = "dismissed\n"; r.location = "/"; return r; }
             if (!onCharger && !m_gateDismissed) {
                 r.status = 503;
@@ -344,7 +345,9 @@ public:
         }
         if (path.startsWith("/stack/")) {
             bool ok = false; const int i = path.mid(7).toInt(&ok); if (!ok || i < 0 || i >= m_list->count()) { r.status = 404; r.type = "text/plain"; r.body = "no such stack\n"; return r; }
-            return html(QString("<p>%1</p><p><img src='/img/stack/%2.jpg' alt='stack'></p>").arg(esc(m_list->item(i)->text())).arg(i), 0);
+            return html(QString("<p>%1</p><p><a href='/download/stack/%2.png'><button type=button>Download 16-bit PNG</button></a> "
+                                "<span class=dim>the stacker's stretched preview at full 16-bit depth; the picture below is a JPEG of it</span></p>"
+                                "<p><img src='/img/stack/%2.jpg' alt='stack'></p>").arg(esc(m_list->item(i)->text())).arg(i), 0);
         }
         if (path == "/forecast") {
             QString h = "<h2>Forecast and nowcast</h2>";
@@ -404,6 +407,17 @@ public:
         if (path.startsWith("/img/stack/") && path.endsWith(".jpg")) {
             bool ok = false; const int i = path.mid(11, path.size() - 15).toInt(&ok); if (!ok || i < 0 || i >= m_list->count()) { r.status = 404; r.type = "text/plain"; r.body = "no such stack\n"; return r; }
             return png(QImage(m_list->item(i)->data(Qt::UserRole).toString() + "/preview.png"), true);
+        }
+        if (path.startsWith("/download/stack/") && path.endsWith(".png")) {       // the stacker's preview.png as it is on disk (16-bit RGB, stretched), not re-encoded
+            bool ok = false; const int i = path.mid(16, path.size() - 20).toInt(&ok); if (!ok || i < 0 || i >= m_list->count()) { r.status = 404; r.type = "text/plain"; r.body = "no such stack\n"; return r; }
+            const QString dir = m_list->item(i)->data(Qt::UserRole).toString();
+            QFile f(dir + "/preview.png");
+            if (!f.open(QIODevice::ReadOnly)) { r.status = 404; r.type = "text/plain"; r.body = "no preview.png in this stack\n"; return r; }
+            QString name = QFileInfo(dir).fileName(); name.replace(QRegularExpression("[^A-Za-z0-9_+-]+"), "_");
+            const StackInfo s = readHeader(dir + "/state.bin");
+            r.type = "image/png"; r.body = f.readAll();
+            r.filename = QString("%1_%2fr_%3min_16bit.png").arg(name).arg(s.frames).arg(s.exposure / 60, 0, 'f', 0).toUtf8();
+            return r;
         }
         r.status = 404; r.type = "text/plain"; r.body = "not found\n"; return r;
     }

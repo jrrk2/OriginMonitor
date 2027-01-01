@@ -2424,7 +2424,7 @@ QJsonObject cmdTrack(const Parsed& p, const Cmd& c)
         return g["ok"].toBool();
     };
     auto startSequence = [&]() {
-        const QJsonObject r = call("sequence", {{"action", "start"}, {"exposure", exposure}, {"iso", iso}, {"pipeline", true}, {"focus_pause", true}, {"auto_exposure", false}, {"lat_deg", site.latDeg}});
+        const QJsonObject r = call("sequence", {{"action", "start"}, {"exposure", exposure}, {"iso", iso}, {"pipeline", true}, {"focus_pause", true}, {"focus_tweak", false}, {"auto_exposure", false}, {"lat_deg", site.latDeg}});
         return r["ok"].toBool() && r["status"].toObject()["active"].toBool();
     };
     log("track_start", {{"object", name}, {"until", until.toString(Qt::ISODate)}, {"exposure_s", exposure}, {"iso", iso}, {"rate_arcsec_per_min", rate * 60}, {"recentre_after_deg", recentreDeg},
