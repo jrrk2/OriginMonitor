@@ -25,7 +25,7 @@ TARGETS = [
     ("NGC_2244_Rosette_Nebula_Nebula",      "ngc2237",  "Rosette Nebula, NGC 2237/2244",    None, None),
     ("NGC_869_884_Double_Cluster_Clear",    "ngc869",   "Double Cluster, NGC 869 and 884",  None, None),
     ("M27_Nebula",                          "m27",      "Dumbbell Nebula, M27",             (761, 459, 600), None),
-    ("M1_Clear",                            "m1",       "Crab Nebula, M1",                  (720, 363, 520), None),
+    ("M1_Nebula",                           "m1",       "Crab Nebula, M1",                  ("c", 520), None),   # the tri-band live stack (2543 frames by 1 Jan 2027), not the Clear one
     ("M57_Nebula",                          "m57",      "Ring Nebula, M57",                 (705, 696, 260), None),
     ("NGC_6946_Fireworks_Galaxy_Nebula",    "ngc6946",  "Fireworks Galaxy, NGC 6946",       (668, 431, 380), None),
     ("M33_Nebula",                          "m33",      "Triangulum Galaxy, M33",           None, None),
@@ -37,6 +37,16 @@ TARGETS = [
     ("NGC_2264_Cone_Christmas_Tree_Nebula", "ngc2264",  "Cone Nebula and Christmas Tree Cluster, NGC 2264", None, None),
     ("M82_Nebula",                          "m82",      "Cigar Galaxy, M82",                (720, 400, 640), None),
     ("M97_Nebula",                          "m97",      "Owl Nebula, M97",                  (745, 430, 300), None),
+    # added 1 Jan 2027, from the live stacks (a name with no final is the stack's own directory; "c" crops: centred on the field, that wide)
+    ("IC_434_Horsehead___NGC_2024_Flame",   "ic434",    "Horsehead and Flame Nebulae, IC 434 and NGC 2024", None, None),
+    ("M51",                                 "m51",      "Whirlpool Galaxy, M51",            ("c", 560), None),
+    ("M81_Nebula",                          "m81",      "Bode's Galaxy, M81",               ("c", 700), None),
+    ("M106_Nebula",                         "m106",     "Spiral galaxy M106",               ("c", 600), None),
+    ("M76_Nebula",                          "m76",      "Little Dumbbell Nebula, M76",      (215, 434, 320), None),
+    ("NGC_891",                             "ngc891",   "Edge-on galaxy NGC 891",           ("c", 600), None),
+    ("M74",                                 "m74",      "Phantom Galaxy, M74",              ("c", 480), None),
+    ("NGC_7331___Stephan_Quintet",          "ngc7331",  "NGC 7331 and Stephan's Quintet",   ("c", 480), None),
+    ("NGC_281_Pacman_Nebula_Nebula",        "ngc281",   "Pacman Nebula, NGC 281",           None, None),
 ]
 # The picture is the stacker's own preview of the same frames, consolidated into stacks/ (tools/consolidate.py) and colour calibrated there against
 # the ESA Gaia DR3 catalogue (LiveStacker::calibrateColour, tools/stack_colour.py); the facts still come from the final. A final named <target>_Nebula
@@ -64,6 +74,47 @@ def facts(d):
     hfr = [r["hfr_arcsec"] for r in good if r.get("hfr_arcsec")]
     return {"frames": s["frames"], "minutes": s["total_exposure_s"] / 60, "nights": sorted(m["nights"]), "filter": s.get("ref_filter") or m.get("filter"),
             "sub": subs[0][0] if subs else None, "hfr": statistics.median(hfr) if hfr else None}
+
+
+# Captions follow the live stack the picture comes from (1 Jan 2027): its frame count and exposure from state.bin, its nights and star sizes from the
+# sequence logs (frames the stacker took in); a final's nights are kept as well, for frames from before the logs (CCDciel imports, restacks)
+_SEQ = None
+def seq_index():
+    global _SEQ
+    if _SEQ is None:
+        import glob
+        _SEQ = collections.defaultdict(list)
+        for fn in sorted(glob.glob("/mnt/fits-backup/claude/sequence_*.jsonl")):
+            for l in open(fn):
+                try: r = json.loads(l)
+                except ValueError: continue
+                p = r.get("file") or ""
+                if r.get("stacked") and "/frames/" in p: _SEQ[p.split("/")[-2]].append(r)
+    return _SEQ
+
+
+def evening(t):
+    import datetime
+    d = datetime.datetime.strptime(t[:19], "%Y-%m-%dT%H:%M:%S") - datetime.timedelta(hours=12)      # frames after midnight belong to the evening before
+    return d.strftime("%Y-%m-%d")
+
+
+def live_facts(src, base=None):
+    import struct
+    b = open(os.path.join(src, "state.bin"), "rb").read(4096)
+    magic, w, h, n = struct.unpack_from("<Iiii", b, 0); o = 16; iso = 800; filt = ""
+    if magic != 0x4C535431: (iso,) = struct.unpack_from("<i", b, o); o += 4
+    if magic == 0x4C535433: (fl,) = struct.unpack_from("<i", b, o); filt = b[o + 4:o + 4 + fl].decode(); o += 4 + fl
+    tot, ref_exp = struct.unpack_from("<2d", b, o)
+    recs = seq_index().get(os.path.basename(src), [])
+    nights = set(base["nights"]) if base else set()
+    nights |= {evening(r["time"]) for r in recs if r.get("time")}
+    subs = collections.Counter(r.get("exposure") for r in recs).most_common(1)
+    hfr = [r["hfr_px"] * 1.478 for r in recs if r.get("hfr_px")]
+    f = dict(base) if base else {}
+    f.update(frames=n, minutes=tot / 60, nights=sorted(nights) or (base or {}).get("nights", []), filter=filt or (base or {}).get("filter"),
+             sub=(subs[0][0], iso) if subs and subs[0][0] else (base or {}).get("sub"), hfr=statistics.median(hfr) if hfr else (base or {}).get("hfr"))
+    return f
 
 
 def night_label(nights):
@@ -115,8 +166,10 @@ def main():
             L = cv2.GaussianBlur(cv2.medianBlur((out.mean(axis=2) * 255).astype(np.uint8), 15).astype(np.float32), (0, 0), 20)
             cy, cx = np.unravel_index(np.argmax(L), L.shape); crop = (int(cx), int(cy), 560)
         else:
-            f = facts(d)
-            src = stack_of(a.finals, name)
+            src = stack_of(a.finals, name) if os.path.isdir(d) else os.path.normpath(os.path.join(a.finals, "..", "stacks", name))
+            f = live_facts(src, facts(d) if os.path.isdir(d) else None)
+            if crop and crop[0] == "c":           # centred crop: the middle of the stacker's preview
+                pw, ph = Image.open(os.path.join(src, "preview.png")).size; crop = (pw // 2, ph // 2, crop[1])
             if box:
                 im = Image.open(os.path.join(src, "preview.png")).convert("RGB").crop(box)
             else:                                   # the largest rectangle the rotated frames all cover (no wedges at the corners)
@@ -124,7 +177,7 @@ def main():
                 arr, rect = GE.from_preview(src, cov, 0.85, 4096)
                 im = Image.fromarray((arr * 255).astype(np.uint8))
                 if crop:                            # card crops are in the stacker preview's pixels (sky orientation, rows flipped from the stored ones)
-                    px0, py0, px1, py1 = GE.live_preview_rect(cov)
+                    px0, py0, px1, py1 = GE.preview_rect(src, cov)
                     crop = (crop[0] - (rect[0] - px0), crop[1] - (rect[1] - py0), crop[2])
         if name in KEEP_PICTURE and os.path.exists(os.path.join(gdir, slug + "_card.jpg")):
             im = Image.open(os.path.join(gdir, slug + ".jpg"))
@@ -173,7 +226,7 @@ footer{color:var(--dim);font-size:14px;padding-bottom:40px}
 <h1>OriginMonitor gallery</h1>
 <p>Deep-sky images taken unattended with a Celestron Origin (152 mm f/2.2 RASA, 1.48&Prime; per pixel) from Cambridge, UK, between %(first)s and %(last)s:
 %(n)d targets, %(hours).1f hours of stacked exposure over %(nights)d nights. Each target is one stack of all its good frames from every night
-(<code>tools/restack.py</code>), shown at the stacker's half resolution with only a background level, a colour calibration and a stretch (no further processing),
+(the live stack, or a restack with <code>tools/restack.py</code>), shown at the stacker's half resolution with only a background level, a colour calibration and a stretch (no further processing),
 cropped to the area every rotated frame covers. The colour is calibrated against the ESA Gaia DR3 catalogue (ESA/Gaia/DPAC): the stack's stars are matched
 to Gaia, each star's camera signal is predicted from a Pickles library spectrum of its BP&minus;RP colour through the filter's published curve and the
 Sony IMX178 sensor's colour response, and the red and blue channels are scaled so that a solar-type star is white (the Rosette's blue channel is too noisy for that, so it keeps the stacker's earlier star-based colour). The sky is then set neutral and the image stretched by the stacker's display stretch, after VeraLux HyperMetric Stretch by Riccardo Paterniti.

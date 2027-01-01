@@ -65,21 +65,34 @@ def largest_rectangle(mask):
     return best[1:]
 
 
-def live_preview_rect(sw1):
-    """the rectangle LiveStacker::preview() crops to (same rule: shrink until every border is 98% covered by 60% of the peak weight), so that its
-    preview.png can be placed in the full frame"""
-    h, w = sw1.shape; cov = sw1 >= 0.6 * sw1.max()
-    x0, y0, x1, y1 = 0, 0, w, h
-    for _ in range(4000):
-        if x1 - x0 <= 32 or y1 - y0 <= 32: break
-        t, bt = cov[y0, x0:x1].mean(), cov[y1 - 1, x0:x1].mean(); l, r = cov[y0:y1, x0].mean(), cov[y0:y1, x1 - 1].mean()
-        worst = min(t, bt, l, r)
-        if worst >= 0.98: break
-        if worst == t: y0 += 1
-        elif worst == bt: y1 -= 1
-        elif worst == l: x0 += 1
-        else: x1 -= 1
+def live_preview_rect(sw1, levels=(0.85, 0.6, 0.4, 0.25)):
+    """the rectangle LiveStacker::preview() crops to (same rule: shrink until every border is 98% covered by 85% of the peak weight, relaxing to
+    60%, 40% then 25% until the middle fifth of the frame is inside), so that its preview.png can be placed in the full frame"""
+    h, w = sw1.shape; mx = sw1.max()
+    for level in levels:
+        cov = sw1 >= level * mx
+        x0, y0, x1, y1 = 0, 0, w, h
+        for _ in range(4000):
+            if x1 - x0 <= 32 or y1 - y0 <= 32: break
+            t, bt = cov[y0, x0:x1].mean(), cov[y1 - 1, x0:x1].mean(); l, r = cov[y0:y1, x0].mean(), cov[y0:y1, x1 - 1].mean()
+            worst = min(t, bt, l, r)
+            if worst >= 0.98: break
+            if worst == t: y0 += 1
+            elif worst == bt: y1 -= 1
+            elif worst == l: x0 += 1
+            else: x1 -= 1
+        if x0 <= w * 2 // 5 and x1 >= w * 3 // 5 and y0 <= h * 2 // 5 and y1 >= h * 3 // 5: break
     return x0, y0, x1, y1
+
+
+def preview_rect(src, sw1):
+    """where the stack's preview.png sits in the full frame, by whichever crop rule matches its size"""
+    from PIL import Image
+    pw, ph = Image.open(os.path.join(src, 'preview.png')).size
+    for levels in ((0.85, 0.6, 0.4, 0.25), (0.6,)):
+        r = live_preview_rect(sw1, levels)
+        if (r[2] - r[0], r[3] - r[1]) == (pw, ph): return r
+    raise ValueError(f'preview {pw}x{ph} matches neither crop rule')
 
 
 def coverage_rect(cov, cover):
@@ -97,7 +110,9 @@ def from_preview(src, sw1, cover, long_side):
     """the stacker's own preview.png (its colour and stretch, as the gallery and the live view), cropped to the fully covered rectangle"""
     import cv2
     im = cv2.imread(os.path.join(src, 'preview.png'), cv2.IMREAD_UNCHANGED)[..., ::-1].astype(np.float32) / 65535.0
-    px0, py0, px1, py1 = live_preview_rect(sw1)
+    for levels in ((0.85, 0.6, 0.4, 0.25), (0.6,)):                  # a preview saved before 2026-11-22 used the old rule (60% only)
+        px0, py0, px1, py1 = live_preview_rect(sw1, levels)
+        if (px1 - px0, py1 - py0) == (im.shape[1], im.shape[0]): break
     if (px1 - px0, py1 - py0) != (im.shape[1], im.shape[0]): raise ValueError(f'preview {im.shape[1]}x{im.shape[0]} does not match the stacker crop {px1 - px0}x{py1 - py0}')
     x0, y0, x1, y1 = coverage_rect(sw1, cover)
     x0, y0, x1, y1 = max(x0, px0), max(y0, py0), min(x1, px1), min(y1, py1)
