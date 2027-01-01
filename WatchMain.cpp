@@ -374,6 +374,7 @@ public:
                 t += "</tr>";
                 for (int r = 0; r < tw->rowCount(); ++r) {
                     if (!day && tw->item(r, 0) && tw->item(r, 0)->data(Qt::UserRole).toBool()) continue;
+                    if (tw->item(r, 0)) { const QDateTime t = tw->item(r, 0)->data(Qt::UserRole + 1).toDateTime(); if (t.isValid() && t.addSecs(3600) <= QDateTime::currentDateTimeUtc()) continue; }   // an hour that is over
                     t += "<tr>";
                     for (int c : cols) {
                         const QTableWidgetItem* it = tw->item(r, c); QString style;
@@ -711,13 +712,14 @@ private:
         m_fcTable->setRowCount(0);
         int row = 0;
         for (const Weather::Hour& h : hrs) {
-            if (h.utc < now.addSecs(-3600) || h.utc > now.addSecs(48 * 3600)) continue;
+            if (h.utc.addSecs(3600) <= now || h.utc > now.addSecs(48 * 3600)) continue;     // from the hour in progress on
             m_fcTable->insertRow(row);
             auto put = [&](int c, const QString& t, const QColor& bg = QColor()) { auto* it = new QTableWidgetItem(t); it->setTextAlignment(Qt::AlignCenter); if (bg.isValid()) { it->setBackground(bg); it->setForeground(Qt::white); } m_fcTable->setItem(row, c, it); };
             put(0, h.utc.toTimeZone(zone).toString("ddd HH:mm")); put(1, QString::number(h.quality, 'f', 2), tint(h.quality));
             const bool wet = h.precipProb >= 40 || h.precip >= 0.1;                                // rain as Weather::quality counts it
             const bool gusty = h.gust > Weather::kGustLimitMs;                                    // too windy to put the rig out
-            m_fcTable->item(row, 0)->setData(Qt::UserRole, sunAlt(h.utc.addSecs(1800)) > 0 && !wet && !gusty);  // dry, calm daylight: hidden unless asked for; rain and gusts always show
+            m_fcTable->item(row, 0)->setData(Qt::UserRole, sunAlt(h.utc.addSecs(1800)) > 0 && !wet && !gusty);
+            m_fcTable->item(row, 0)->setData(Qt::UserRole + 1, h.utc);                          // the web page drops hours that have passed since the last rebuild  // dry, calm daylight: hidden unless asked for; rain and gusts always show
             put(2, h.models.isEmpty() ? "-" : QString("%1 - %2").arg(h.qMin, 0, 'f', 2).arg(h.qMax, 0, 'f', 2));
             put(3, QString::number(h.cloud, 'f', 0)); put(4, QString::number(h.low, 'f', 0)); put(5, QString::number(h.mid, 'f', 0)); put(6, QString::number(h.high, 'f', 0)); put(7, QString::number(h.precipProb, 'f', 0), wet ? tint(0) : QColor());
             put(8, QString::number(h.wind, 'f', 0)); put(9, QString::number(h.gust, 'f', 0), h.gust > Weather::kGustLimitMs ? tint(0) : QColor());   // red: too windy to put the rig out
