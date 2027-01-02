@@ -3066,7 +3066,10 @@ QJsonObject cmdSurvey(const Parsed& p, const Cmd& c)
             // put every frame over 0.6. The survey can only start at Sun -12 (the slew guard), and on 2026-12-11 it called all 28 places "silhouette", near-zenith frames with 300 stars
             // included, which went into the obstruction map. Below 2000 ADU of sky only "much darker than the others" counts.
             const double skyAdu = r["median_adu"].toDouble() - 4985;
-            QString why; if (ratio < 0.35) why = "much darker than the other samples"; else if (skyAdu >= 2000 && r["spread"].toDouble() > 0.6) why = "frame far from uniform (silhouette)";
+            // a frame full of stars is open sky whatever its brightness: the twilight fades during the survey, so the later places are "much darker" than the median, and on
+            // 11 Dec-1 Jan 44 of 50 "obstructed" places had 50-300 stars (high in the north-west among them), which went into the obstruction map
+            QString why; const bool starry = r["stars"].toInt() >= 50;
+            if (starry) ; else if (ratio < 0.35) why = "much darker than the other samples"; else if (skyAdu >= 2000 && r["spread"].toDouble() > 0.6) why = "frame far from uniform (silhouette)";
             r["obstructed"] = !why.isEmpty(); if (!why.isEmpty()) { r["why"] = why; ++blocked; }
             call("sky_note", {{"az", r["az"]}, {"alt", r["alt"]}, {"obstructed", !why.isEmpty()}}, 10000);
         }
