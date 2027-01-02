@@ -90,6 +90,10 @@ private:
     // each target's own moonless sky ("<stack dir name>|iso800" -> the last 15 rates): the one dark baseline is the darkest patch of sky seen, and a target beside a bright
     // star (the Horsehead by Alnitak, 160 ADU/s against a baseline of about 10) reads far above it with no Moon at all, so moon glow is judged against the target's own sky
     QMap<QString, QList<double>> m_targetDark;
+    // a typical moonless sky at this ISO: the median of the targets' own moonless levels (each its lower quartile), once 3 targets have one; else the darkest-ever baseline.
+    // The darkest-ever rate (9.6 ADU/s at ISO 800) is far below most targets' moonless skies here (35-160), so measured against it every moonlit frame failed:
+    // 625 good frames (140 stars each) of M63, M101, M44, M1, NGC 4565 and M3 on 2026-12-31, 01:00-05:00
+    double typicalDarkRate(const QString& isoKey) const;
     static constexpr int kTargetDarkMin = 5, kTargetDarkKeep = 15;
     struct GlowRef { QString key; double own = 0; QDateTime at; };
     GlowRef m_glowRef;                                        // the latest glow hop's stand-in moonless level, for one target and ISO

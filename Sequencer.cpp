@@ -40,7 +40,8 @@ QJsonObject Sequencer::start(const QJsonObject& req)
     m_frames = m_good = m_bad = m_badRun = m_probes = 0; m_cycles = 0; m_sumCaptureMs = m_sumAnalysisMs = m_sumCycleMs = m_sumCycleExpS = 0;
     m_haveLastReady = false; m_outstanding = m_awaitDl = 0; m_reqTimes.clear(); m_reqExp.clear(); m_expectAnalysis = false; m_sumDownloadMs = 0; m_state = State::Shooting; m_stopReason.clear(); m_lastVerdict.clear(); m_last = QJsonObject();
     QDir().mkpath(originDataDir());
-    m_logPath = originDataDir() + "/sequence_" + QDate::currentDate().toString("yyyyMMdd") + ".jsonl";
+    // one file per night: named by the date on which the Julian day began (noon UTC), so a night never splits at midnight
+    m_logPath = originDataDir() + "/sequence_" + QDateTime::currentDateTimeUtc().addSecs(-12 * 3600).date().toString("yyyyMMdd") + ".jsonl";
     m_cImg = connect(m_b, &OriginBackend::tiffImageDownloaded, this, &Sequencer::onImage);
     m_cFoc = connect(m_b, &OriginBackend::focusEvaluated, this, &Sequencer::onFocus);
     m_cMsg = connect(m_b, &OriginBackend::messageReceived, this, &Sequencer::onMessage);

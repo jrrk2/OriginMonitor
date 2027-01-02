@@ -229,7 +229,7 @@ const QList<Cmd>& commands()
         v.append({"goto-body", "action", "Slew to the Sun-free position of a Moon or planet now (topocentric J2000 from CSPICE) and report where it was aimed. Refuses below 20 deg altitude and the Sun (never point the telescope at the Sun).", "", true, false,
                   {P("name", 's', "moon, mercury, venus, mars, jupiter, saturn, uranus, neptune or pluto"), O("lat", 'd', "site latitude", "52.2054"), O("lon", 'd', "site longitude", "0.1218"), O("timeout", 'i', "seconds", "240")}});
         v.append({"planets", "action", "Shoot the planets now (the run calls it in the twilight windows: see schedule's twilight_planets and run --twilight-planets): for each planet above 20 deg and the horizon profile, in the order the plan gives (the one that leaves first goes first), goto, find the exposure that puts the disc at about 40% of full scale without saturating (ISO 100 by default), take --frames frames for stacking, and for Jupiter and Saturn a few longer frames that show the moons. Frames go to <data dir>/planets/<night>/<planet>/. Needs an aligned mount; refuses the Sun and an unattended run.", "", true, false,
-                  [] { QList<Arg> a = {O("names", 's', "planets to shoot, comma-separated (default: --planets, those up now)"), O("frames", 'i', "frames per planet at the disc exposure", "20"), O("iso", 'i', "ISO", "100"),
+                  [] { QList<Arg> a = {O("names", 's', "planets to shoot, comma-separated (default: --planets, those up now)"), O("frames", 'i', "frames per planet at the disc exposure (cut short so each planet still up gets its share of --max-minutes)", "200"), O("iso", 'i', "ISO", "100"),
                                        O("moon-frames", 'i', "longer frames for the moons of Jupiter and Saturn (0: none)", "3"),
                                        O("dither", 'i', "re-point at the planet every this many frames (0: never), so the frames fall on different fractions of a pixel and a drizzled stack fills its finer grid (the mount tracks so steadily that 300 Saturn frames sat on the same sub-pixel, 30 Dec 2026; a goto lands within arcminutes, which is offset enough)", "10"), O("max-minutes", 'd', "stop starting new planets after this many minutes", "40"), O("dry-run", 'b', "list what would be shot, no motion"),
                                        O("measure", 's', "only measure this FITS frame as the exposure search does (peak, sky, position); no motion")};
@@ -2306,8 +2306,11 @@ QJsonObject cmdPlanets(const Parsed& p, const Cmd& c)
         if (!found) { r["error"] = "the planet did not stand out of the sky (cloud, or something in the way)"; shot.append(r); note({{"planets", "not found"}, {"at", r}}); continue; }
         r["exposure_s"] = e; r["iso"] = iso; r["offset_px"] = QJsonArray{x - w / 2, y - h / 2};
         int ok = 0, dithers = 0; double sumPk = 0; const int ditherEvery = std::max(0, int(num(p, c, "dither")));
+        // this planet's share of the time left, so the planets still to come are not starved by a long burst on the first
+        const QDateTime shareEnd = QDateTime::currentDateTimeUtc().addSecs(QDateTime::currentDateTimeUtc().secsTo(deadline) / (pending.size() + 1));
         for (int k = 0; k < frames; ++k) {
             if (stopping()) break;
+            if (!pending.isEmpty() && QDateTime::currentDateTimeUtc() >= shareEnd) { r["cut_short"] = "its share of the window used; the other planets follow"; break; }
             if (ditherEvery > 0 && k > 0 && k % ditherEvery == 0) {
                 Astro::BodyView bd; Astro::bodyPosition(n, o.site, QDateTime::currentDateTimeUtc(), &bd);
                 const QJsonObject dg = call("goto", {{"ra_hours", bd.eq.raHours}, {"dec_deg", bd.eq.decDeg}, {"timeout", 120}}, 150000);
@@ -2399,7 +2402,7 @@ QJsonObject cmdTrack(const Parsed& p, const Cmd& c)
     if (trailPx > 3) note({{"warning", QString("the object moves %1 px in a %2 s frame: it will trail; consider a shorter --exposure").arg(trailPx, 0, 'f', 1).arg(exposure)}});
 
     const QString safe = QString(name).replace(QRegularExpression("[^a-z0-9]+"), "_");
-    const QString logPath = originDataDir() + "/track_" + safe + "_" + QDateTime::currentDateTime().toString("yyyyMMdd") + ".jsonl";
+    const QString logPath = originDataDir() + "/track_" + safe + "_" + QDateTime::currentDateTimeUtc().addSecs(-12 * 3600).date().toString("yyyyMMdd") + ".jsonl";   // by Julian day, as the frame log
     QFile logf(logPath); if (!logf.open(QIODevice::Append)) return failure("cannot write " + logPath);
     auto log = [&](const QString& what, QJsonObject o) { o["event"] = what; o["time"] = QDateTime::currentDateTimeUtc().toString(Qt::ISODateWithMs); logf.write(QJsonDocument(o).toJson(QJsonDocument::Compact) + "\n"); logf.flush(); note(o); };
     auto state = [&](const QString& phase) {

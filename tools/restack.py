@@ -190,9 +190,11 @@ def main():
     ap.add_argument('--data', default=os.environ.get('ORIGIN_DATA_DIR', '/mnt/fits-backup/claude')); ap.add_argument('--out')
     ap.add_argument('--only', default=''); ap.add_argument('--jobs', type=int, default=3); ap.add_argument('--dry-run', action='store_true')
     ap.add_argument('--redo', action='store_true', help='rebuild groups that already have a manifest.json (default: skip them)')
+    ap.add_argument('--keep-moon-glow', action='store_true', help='offer frames the live check called moon_glow; the stacker judges the glow again (with --max-moon 1)')
     ap.add_argument('--max-moon', type=float, default=0.3, help='leave out frames with the Moon up and more than this fraction lit (default 0.3; 1 keeps them)')
     ap.add_argument('--stackfiles', default=os.path.join(ROOT, 'build', 'stackfiles', 'StackFiles'))
     a = ap.parse_args(); out = a.out or os.path.join(a.data, 'finals')
+    if a.keep_moon_glow: REJECT.discard('moon_glow')
     groups = group(frames(a.data, a.max_moon))
     if a.only: groups = [g for g in groups if any(o.lower() in (g['name'] + ' ' + ' '.join(g['aliases'])).lower() for o in a.only.split(','))]
     groups.sort(key=lambda g: -len(g['rows']))

@@ -162,10 +162,20 @@ QJsonObject SkyMonitor::setGlowReference(const QString& target, const QStringLis
     // the median: one offset can land on something bright (2 deg west of the Horsehead is Alnilam); for an even count the mean of the middle two
     std::sort(rates.begin(), rates.end());
     const int n = rates.size(); const double sky = n % 2 ? rates[n / 2] : 0.5 * (rates[n / 2 - 1] + rates[n / 2]);
-    const double glare = std::max(0.0, targetRate - sky), own = glare + m_darkRate[isoKey];
+    const double glare = std::max(0.0, targetRate - sky), own = glare + typicalDarkRate(isoKey);   // the target's own light on top of a typical moonless sky, not the darkest ever
     m_glowRef = {safeName(target) + "|" + isoKey, own, utc};
     return {{"ok", true}, {"target", target}, {"iso", iso}, {"offset_sky_rate", sky}, {"target_rate", targetRate}, {"glare_rate", glare}, {"dark_rate", m_darkRate[isoKey]},
-            {"stand_in_moonless_rate", own}, {"frames", each}};
+            {"typical_dark_rate", typicalDarkRate(isoKey)}, {"stand_in_moonless_rate", own}, {"frames", each}};
+}
+
+double SkyMonitor::typicalDarkRate(const QString& isoKey) const
+{
+    QList<double> q;
+    for (auto it = m_targetDark.begin(); it != m_targetDark.end(); ++it)
+        if (it.key().endsWith("|" + isoKey) && it.value().size() >= kTargetDarkMin) { QList<double> s = it.value(); std::sort(s.begin(), s.end()); q << s[s.size() / 4]; }
+    if (q.size() < 3) return m_darkRate.value(isoKey);
+    std::sort(q.begin(), q.end());
+    return q.size() % 2 ? q[q.size() / 2] : 0.5 * (q[q.size() / 2 - 1] + q[q.size() / 2]);
 }
 
 void SkyMonitor::loadSkyMap()
@@ -535,6 +545,9 @@ QJsonObject SkyMonitor::process(const QByteArray& fits, double exposureS, int is
     }
     else if (m_glowRef.key == tdKey && m_glowRef.own > 0 && m_glowRef.at.isValid() && m_glowRef.at.secsTo(utc) < kGlowRefMaxAgeS) {
         glowBasis = "offsets"; glowExcess = bgRate / m_glowRef.own - 1.0; o["glow_reference_rate"] = m_glowRef.own; o["sky_excess_over_glow_reference"] = glowExcess;
+    }
+    else if (const double typ = typicalDarkRate(isoKey); typ > m_darkRate.value(isoKey)) {
+        glowBasis = "typical_dark"; glowExcess = bgRate / typ - 1.0; o["typical_dark_rate"] = typ; o["sky_excess_over_typical_dark"] = glowExcess;
     }
     o["glow_basis"] = glowBasis;
     const bool ownBaseline = glowBasis != "single_baseline";
